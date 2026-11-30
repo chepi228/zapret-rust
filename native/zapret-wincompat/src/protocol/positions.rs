@@ -17,7 +17,7 @@ const EXTENSIONS: u32 = 7;
 const SNI: u32 = 8;
 
 #[repr(C)]
-struct Position {
+pub(crate) struct Position {
     offset: i16,
     marker: u32,
 }
@@ -146,6 +146,38 @@ fn resolve(data: &[u8], payload: u32, position: &Position) -> isize {
         7 => http_position(position.marker, position.offset, data),
         9 => tls_position(position.marker, position.offset, data),
         _ => absolute(position.marker, position.offset, data.len()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Position {
+    pub(crate) fn from_argument(text: &str) -> Option<Self> {
+        let literal = text.as_bytes();
+        let mut result = Self {
+            offset: 0,
+            marker: 0,
+        };
+        if let Ok(offset) = text.parse::<i16>() {
+            return Some(Self {
+                offset,
+                marker: ABSOLUTE,
+            });
+        }
+        let marker_len = literal
+            .iter()
+            .position(|byte| matches!(byte, b'+' | b'-'))
+            .unwrap_or(literal.len());
+        if marker_len == 0
+            || !literal[..marker_len].iter().all(u8::is_ascii_alphabetic)
+            || (marker_len != literal.len() && text[marker_len..].parse::<i16>().is_err())
+        {
+            return None;
+        }
+        parse(literal, &mut result).then_some(result)
+    }
+
+    pub(crate) fn in_payload(&self, data: &[u8], payload: u32) -> Option<usize> {
+        resolve(data, payload, self).try_into().ok()
     }
 }
 

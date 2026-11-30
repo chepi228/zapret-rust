@@ -1,17 +1,54 @@
-# zapret-rust для Linux
+# Пакетный движок zapret-rust для Linux
 
-Linux x86_64 поддерживается в версии 1.5. В архиве есть нативный исполняемый файл Rust `zapret-rust` с консольным меню, локальным SOCKS5, сравнением двух TCP-профилей и мостом Telegram Desktop. Сборка использует glibc, OpenSSL 3 и системные корневые сертификаты. Релизный архив проверен на Debian 12. [Архив Linux x86_64](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64.tar.gz)
+Preview для Linux x86_64 использует NFQUEUE и запускает пользовательские сценарии через Luna Core. На вход подаются исходящие TCP-пакеты IPv4 и IPv6 из цепочки `output`. Движок умеет пропустить или отклонить пакет, изменить данные с сохранением длины либо разделить HTTP-запрос или TLS ClientHello на TCP-сегменты. Сборке нужны glibc 2.34 или новее, OpenSSL 3 и системные корневые сертификаты. [Архив движка Linux x86_64](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.tar.gz) · [SHA-256](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.tar.gz.sha256)
 
-## Запуск
+## Проверка после распаковки
 
-Сохраните архив и соседний файл `.sha256` в одной папке. Из этой папки выполните:
+Сохраните архив и соседний файл `.sha256` в одной папке. Команда `engine --dry-run` загружает Lua и проверяет выбранную функцию без прав администратора.
 
 ```sh
-sha256sum -c zapret-rust-v1.5-linux-x86_64.tar.gz.sha256
-tar -xzf zapret-rust-v1.5-linux-x86_64.tar.gz
+sha256sum -c zapret-rust-v1.5-linux-x86_64-engine-preview.tar.gz.sha256
+tar -xzf zapret-rust-v1.5-linux-x86_64-engine-preview.tar.gz
 cd zapret-rust
-./zapret-rust
+./zapret-rust engine --dry-run --lua-init lua/web.lua --lua-desync web:pos=1,midsld
 ```
+
+Пункт **5** в меню проверяет встроенное правило Lua. Приёмочный скрипт запускает ядро и тестовый сервер в отдельном сетевом пространстве имён. Он проверяет изменение HTTP-заголовка пользовательским Lua и получение HTTP 200 по IPv4 и TLS по IPv4 и IPv6 после разбиения пакетов. Ему нужны `ip`, `nft`, `openssl`, `curl` и `python3`.
+
+```sh
+sudo sh /path/to/source/dev/tests/linux-engine-nfqueue.sh ./zapret-rust
+```
+
+## Подключение к NFQUEUE
+
+Для привязки очереди нужен `CAP_NET_ADMIN`, для отправки сегментов нужен `CAP_NET_RAW`. Номер `--qnum` должен совпадать с номером очереди, выбранным в nftables. Пример использует очередь 201 и резервирует бит метки `0x20000000`. Выберите свободные номер очереди и бит, если на машине уже есть правила маркировки.
+
+```sh
+sudo ./zapret-rust --json engine --qnum 201 --lua-init lua/web.lua --lua-desync web:pos=1,midsld --fwmark 0x20000000
+```
+
+Во втором терминале подключите исходящий TCP к очереди. `bypass` пропускает пакеты при отсутствии слушателя. Уточните фильтр по интерфейсу или адресам, чтобы применить обработку к нужным соединениям.
+
+```sh
+sudo nft -f - <<'NFT'
+add table inet zapret_rust_preview
+add chain inet zapret_rust_preview output { type filter hook output priority mangle; policy accept; }
+add rule inet zapret_rust_preview output meta mark & 0x20000000 != 0 accept
+add rule inet zapret_rust_preview output tcp dport { 80, 443 } queue num 201 bypass
+NFT
+```
+
+После прогона удалите таблицу `sudo nft delete table inet zapret_rust_preview` и завершите процесс через Ctrl+C. С `--json` итоговые счётчики покажут обработанные Lua пакеты, разбиения, изменения и ошибки.
+
+## Сценарии Lua
+
+Встроены функции `pass`, `drop`, `multisplit` и `multidisorder`. `--lua-init` загружает файл, а `--lua-desync` выбирает глобальную функцию в форме `function rule(ctx, desync)`. В `desync` доступны `outgoing`, `l7payload`, `src`, `dst`, `fwmark`, `arg.pos`, `dis.payload` и `dis.tcp` с полями `th_sport`, `th_dport`, `th_seq`, `th_flags`. Возврат `VERDICT_MODIFY` применяет значение `dis.payload` той же длины. Для разбиения поддерживаются числовые смещения и маркеры `host`, `endhost`, `sld`, `midsld`, `endsld`, `method`, `extlen`, `sniext`.
+
+Preview покрывает исходящий TCP. Перенос Windows-профилей с UDP, `fake`, `circular` и полного API сценариев Lua остаётся отдельной работой.
+
+## SOCKS5
+
+Первый Linux-архив 1.5 содержит SOCKS5, HTTPS-проверку и мост Telegram. Эти команды доступны и в preview. [Архив SOCKS5](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64.tar.gz)
 
 Пункт **1** запускает SOCKS5 на `127.0.0.1:1080` с разрешением имён на стороне прокси. Укажите этот адрес в браузере или другом TCP-приложении. Запуск выполняется в пользовательском терминале. Ctrl+C останавливает текущий экземпляр.
 
@@ -41,7 +78,7 @@ curl --proxy socks5h://127.0.0.1:1080 https://example.com/
 ./zapret-rust start --auto
 ```
 
-Проверка HTTPS измеряет доступность HTTP-ответов. Linux-приложение работает с TCP через SOCKS5. Для системной обработки трафика Linux предусмотрен отдельный установщик upstream.
+Проверка в меню SOCKS5 измеряет доступность HTTP-ответов на маршруте через прокси.
 
 ## Telegram Desktop
 
@@ -52,8 +89,6 @@ curl --proxy socks5h://127.0.0.1:1080 https://example.com/
 
 В другом терминале выполните `./zapret-rust telegram link` и откройте выведенную ссылку в Telegram Desktop. Она содержит секрет прокси. `./zapret-rust --json telegram check` проверяет ответ Telegram через запущенный локальный мост. Конфигурация сохраняется в личном файле `telegram.json`.
 
-## Сборка и системный установщик
+## Сборка
 
-Для сборки из исходников под Linux нужен Rust с компонентом `rust-docs`, компилятор C, `pkg-config` и заголовки OpenSSL. Команда `sh dev/build-linux.sh` создаёт архив с контрольной суммой в `dist/linux`.
-
-В опубликованном релизе 1.4 для Linux доступен установщик оригинального zapret2 v1.0.7 с движком `nfqws2`. Режим `--prepare-only` подготавливает файлы upstream. [Установщик релиза 1.4](https://github.com/chepi228/zapret-rust/releases/download/v1.4/zapret-rust-v1.4-linux-install.sh) · [Руководство upstream](https://github.com/bol-van/zapret2/tree/v1.0.7#english)
+Для сборки из исходников под Linux нужен Rust с компонентом `rust-docs`, компилятор C, `pkg-config` и заголовки OpenSSL. Команда `sh dev/build-linux.sh` создаёт архив с контрольной суммой в `dist/linux`. Linux-адаптер находится в `native/zapret-linux/src/engine`, общие операции с пакетами в `native/zapret-wincompat/src/dataplane.rs` используют существующие модули разбора и сборки пакетов.

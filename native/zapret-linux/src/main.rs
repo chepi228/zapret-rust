@@ -1,5 +1,7 @@
 mod check;
 mod config;
+#[cfg(target_os = "linux")]
+mod engine;
 mod proxy;
 mod tls;
 
@@ -23,7 +25,7 @@ use tokio::{net::TcpListener, time::timeout};
 #[command(
     name = "zapret-rust",
     version = zapret_core::PACKAGE_VERSION,
-    about = "Локальный SOCKS5, проверка HTTPS и мост Telegram для Linux"
+    about = "Пакетный движок Linux NFQUEUE с Lua, SOCKS5 и мост Telegram"
 )]
 struct Cli {
     /// Каталог с config.json и telegram.json.
@@ -40,6 +42,9 @@ struct Cli {
 enum Command {
     /// Открыть консольное меню.
     Menu,
+    /// Запустить пакетный движок Rust с Lua на Linux NFQUEUE.
+    #[cfg(target_os = "linux")]
+    Engine(engine::EngineArgs),
     /// Запустить локальный SOCKS5.
     Start {
         /// Адрес loopback и порт для этого запуска.
@@ -244,8 +249,11 @@ async fn menu(directory: &Path) -> Result<()> {
     loop {
         println!(
             "\n1  Запустить SOCKS5\n2  Проверить HTTPS и сравнить профили\n\
-             3  Запустить мост Telegram\n4  Проверить локальный SOCKS5\n0  Выход"
+             3  Запустить мост Telegram\n4  Проверить локальный SOCKS5"
         );
+        #[cfg(target_os = "linux")]
+        println!("5  Проверить пакетный движок NFQUEUE и Lua");
+        println!("0  Выход");
         print!("Выбор > ");
         io::stdout().flush()?;
         let mut line = String::new();
@@ -259,6 +267,8 @@ async fn menu(directory: &Path) -> Result<()> {
                 .and_then(|report| print_comparison(&report, false)),
             "3" => return telegram(directory, Telegram::Start).await,
             "4" => status(Settings::load(directory)?, false).await,
+            #[cfg(target_os = "linux")]
+            "5" => engine::run(engine::EngineArgs::preview(), false).await,
             "0" => return Ok(()),
             _ => continue,
         };
@@ -271,6 +281,8 @@ async fn menu(directory: &Path) -> Result<()> {
 async fn run(cli: Cli) -> Result<()> {
     let directory = config::directory(cli.config_dir)?;
     match cli.command {
+        #[cfg(target_os = "linux")]
+        Some(Command::Engine(args)) => engine::run(args, cli.json).await,
         Some(Command::Start {
             listen,
             upstream,

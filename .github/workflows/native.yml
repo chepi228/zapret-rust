@@ -175,7 +175,7 @@ jobs:
           if-no-files-found: ignore
 
   linux-native:
-    name: Linux native (x86_64)
+    name: Linux packet engine (x86_64)
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
@@ -185,12 +185,12 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal --component clippy,rustfmt,rust-docs
           echo RUSTUP_TOOLCHAIN=1.99.1 >> "$GITHUB_ENV"
       - name: Install build dependencies
-        run: sudo apt-get install -y libssl-dev pkg-config
+        run: sudo apt-get install -y libssl-dev pkg-config nftables iproute2
       - name: Test the Linux application and shared crates
         run: |
-          cargo fmt --manifest-path native/Cargo.toml -p zapret-linux -p zapret-core -- --check
-          cargo clippy --locked --manifest-path native/Cargo.toml -p zapret-linux -p zapret-core --all-targets -- -D warnings
-          cargo test --locked --manifest-path native/Cargo.toml -p zapret-linux -p zapret-core -p telegram-core
+          cargo fmt --manifest-path native/Cargo.toml -p zapret-linux -p zapret-core -p zapret-wincompat -- --check
+          cargo clippy --locked --manifest-path native/Cargo.toml -p zapret-linux -p zapret-core -p zapret-wincompat --all-targets -- -D warnings
+          cargo test --locked --manifest-path native/Cargo.toml -p zapret-linux -p zapret-core -p zapret-wincompat -p telegram-core
       - name: Build and check the Linux archive
         run: |
           output="$RUNNER_TEMP/zapret-linux"
@@ -200,9 +200,15 @@ jobs:
           tar -xzf ./*.tar.gz
           ./zapret-rust/zapret-rust --version
           ./zapret-rust/zapret-rust --config-dir "$RUNNER_TEMP/zapret-config" --json status
+          ./zapret-rust/zapret-rust engine --dry-run --lua-init zapret-rust/lua/web.lua --lua-desync web:pos=1,midsld
+      - name: Exercise packaged Lua rules and Linux NFQUEUE in a private namespace
+        run: |
+          sudo modprobe nfnetlink_queue
+          sudo modprobe nft_queue
+          sudo sh dev/tests/linux-engine-nfqueue.sh "$RUNNER_TEMP/zapret-linux/zapret-rust/zapret-rust"
       - uses: actions/upload-artifact@v4
         with:
-          name: zapret-rust-linux-x86_64
+          name: zapret-rust-linux-x86_64-engine-preview
           path: |
             ${{ runner.temp }}/zapret-linux/*.tar.gz
             ${{ runner.temp }}/zapret-linux/*.tar.gz.sha256

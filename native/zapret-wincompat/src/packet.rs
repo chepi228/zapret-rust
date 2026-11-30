@@ -32,13 +32,13 @@ const IPV6_SHIM6: u8 = 140;
 
 #[repr(C)]
 #[derive(Debug, Default, PartialEq, Eq)]
-struct PacketLayout {
-    packet_len: usize,
-    ip_header_len: usize,
-    transport_header_len: usize,
+pub(super) struct PacketLayout {
+    pub(super) packet_len: usize,
+    pub(super) ip_header_len: usize,
+    pub(super) transport_header_len: usize,
     fragment_offset: u16,
-    version: u8,
-    protocol: u8,
+    pub(super) version: u8,
+    pub(super) protocol: u8,
     fragmented: u8,
 }
 
@@ -231,7 +231,7 @@ fn ipv6_extensions(mut payload: &[u8], first: u8, find: Option<u8>) -> Ipv6Exten
     extensions
 }
 
-fn packet_layout(packet: &[u8], allow_partial: bool) -> PacketLayout {
+pub(super) fn packet_layout(packet: &[u8], allow_partial: bool) -> PacketLayout {
     let mut layout = PacketLayout {
         packet_len: packet.len(),
         ..PacketLayout::default()

@@ -2,7 +2,7 @@
 
 **YouTube, Discord and Telegram Desktop on Windows 10/11 x64.** If your ISP restricts access through deep packet inspection (DPI), zapret-rust helps you choose a strategy for your connection. One menu lets you start the bypass, test Discord attachments and connect Telegram to a local bridge.
 
-**[Windows x64](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-windows-x64.zip)** · **[Linux x86_64](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64.tar.gz)** · [Release 1.5](https://github.com/chepi228/zapret-rust/releases/tag/v1.5) · [Version history](CHANGELOG.md) · [Русский](README.md)
+**[Windows x64](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-windows-x64.zip)** · **[Linux x86_64 packet engine preview](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.tar.gz)** · [Release 1.5](https://github.com/chepi228/zapret-rust/releases/tag/v1.5) · [Version history](CHANGELOG.md) · [Русский](README.md)
 
 ## Start on Windows
 
@@ -91,17 +91,13 @@ Choose **4 → 1**, then accept the proxy link in Telegram Desktop. The bridge l
 
 The Windows guide covers all menu options, custom lists and recovery after an interrupted update. [Windows guide in Russian](docs/windows.md)
 
-## Downloads and Linux
+## Linux x86_64
 
-The Windows and Linux archives unpack into a `zapret-rust` folder. [SHA-256 checksums](https://github.com/chepi228/zapret-rust/releases/download/v1.5/SHA256SUMS.txt)
+The Linux preview runs the Rust packet engine with `./zapret-rust engine`. It receives packets through Linux NFQUEUE and runs Lua rules with Luna Core. Packet decoding, split positions and checksum calculation use the same Rust code as the Windows package. [Linux engine guide](docs/linux.md)
 
-The native Linux x86_64 build includes a local SOCKS5 proxy for applications, HTTPS checks, and the Rust Telegram bridge. [Build and run on Linux](docs/linux.md)
+The first Linux archive published for 1.5 contains the separate SOCKS5 proxy, HTTPS checks and the Telegram bridge. [Linux SOCKS5 archive](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64.tar.gz)
 
-The installer from release 1.4 downloads upstream **zapret2 v1.0.7**, verifies its SHA-256 and opens its interactive setup. Add `--prepare-only` to prepare the files without installing the system service. [Release 1.4 installer](https://github.com/chepi228/zapret-rust/releases/download/v1.4/zapret-rust-v1.4-linux-install.sh)
-
-```sh
-sh zapret-rust-v1.4-linux-install.sh
-```
+[Release 1.5 checksums](https://github.com/chepi228/zapret-rust/releases/download/v1.5/SHA256SUMS.txt) · [Linux preview SHA-256](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.tar.gz.sha256)
 
 ## Components and credits
 

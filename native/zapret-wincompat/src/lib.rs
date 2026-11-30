@@ -32,6 +32,8 @@ mod conntrack;
 mod conntrack_lifecycle;
 #[cfg(windows)]
 mod console;
+#[cfg(target_os = "linux")]
+pub mod dataplane;
 #[cfg(windows)]
 mod desync_policy;
 mod dns_response;
@@ -44,6 +46,7 @@ mod engine_entry;
 mod engine_fuzz;
 #[cfg(windows)]
 mod engine_lifecycle;
+#[cfg(windows)]
 mod engine_loop;
 #[cfg(windows)]
 mod engine_prefix;
@@ -61,6 +64,7 @@ mod ip_pool;
 #[cfg(windows)]
 mod list_lifecycle;
 mod list_registry;
+#[cfg(windows)]
 mod lists;
 mod logging;
 mod lua_aes;
@@ -88,6 +92,7 @@ mod lua_instance;
 mod lua_interfaces;
 #[cfg(windows)]
 mod lua_invocation;
+#[cfg(windows)]
 mod lua_numeric;
 #[cfg(windows)]
 mod lua_packet_arguments;
@@ -168,6 +173,7 @@ mod timer_lifecycle;
 mod timers;
 #[cfg(windows)]
 mod tls_debug_policy;
+#[cfg(windows)]
 mod trial_startup;
 #[cfg(windows)]
 mod windivert;

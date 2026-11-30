@@ -1375,6 +1375,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "luna-core"
+version = "4.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0162144beb06b927dce484b6447ca7ec6a62f331bbd257b6c16eab9186497c82"
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1456,6 +1462,18 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "tempfile",
+]
+
+[[package]]
+name = "nfq"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b36d0d229b49eb06057d61a09d7bcba023e31920530ddd00031d6ce6d256ccfe"
+dependencies = [
+ "bytes",
+ "libc",
+ "rustix",
+ "zerocopy",
 ]
 
 [[package]]
@@ -3118,17 +3136,22 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
+ "luna-core",
  "native-tls",
+ "nfq",
  "rcgen",
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "telegram-core",
  "tempfile",
  "tokio",
  "tokio-native-tls",
  "url",
  "zapret-core",
+ "zapret-wincompat",
 ]
 
 [[package]]

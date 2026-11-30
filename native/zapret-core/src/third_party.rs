@@ -209,6 +209,10 @@ fn notice_files(package: &Package) -> Result<Vec<PathBuf>> {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dev/upstream-licenses/grammers");
         files.extend(["LICENSE-APACHE", "LICENSE-MIT"].map(|n| upstream.join(n)));
     }
+    // The pinned Luna Core crate omits the MIT text stored at its workspace root.
+    if files.is_empty() && package.name == "luna-core" && package.version == "4.0.2" {
+        files.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../licenses/LICENSE-Luna.txt"));
+    }
     if let Some(path) = &package.license_file {
         let path = directory.join(path);
         if !files.contains(&path) {

@@ -38,7 +38,7 @@ pub(super) fn hello(data: &[u8], kind: u8, partial: bool) -> bool {
         && handshake_hello(&data[5..], kind, partial)
 }
 
-pub(super) fn client_partial(data: &[u8]) -> bool {
+pub(crate) fn client_partial(data: &[u8]) -> bool {
     hello(data, 1, true)
 }
 

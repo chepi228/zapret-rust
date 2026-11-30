@@ -35,7 +35,7 @@ fn skip_horizontal_space(data: &[u8]) -> &[u8] {
     &data[start..]
 }
 
-pub(super) fn request(data: &[u8]) -> bool {
+pub(crate) fn request(data: &[u8]) -> bool {
     if !METHODS.iter().any(|method| data.starts_with(method)) {
         return false;
     }

@@ -4,7 +4,7 @@
 mod detect;
 pub(super) mod http;
 mod names;
-mod positions;
+pub(super) mod positions;
 pub(super) mod probe;
 pub(super) mod quic;
 pub(super) mod tls;

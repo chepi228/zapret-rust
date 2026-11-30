@@ -358,7 +358,7 @@ fn finish_packet(packet: &mut [u8], options: &Finish) -> Result<usize, FinishErr
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn finish_assembly(
     packet: &mut [u8],
     ip_length: usize,
