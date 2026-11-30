@@ -39,28 +39,54 @@ pub(super) struct ListFile {
     #[cfg(target_pointer_width = "32")]
     _prefix_padding: [u8; 4],
     filename_storage: Vec<u8>,
-    checked_in_search: Cell<u64>,
+    checked_in_scope: Cell<u64>,
 }
 
-// One engine thread owns a registry. Profiles can share the same ListFile.
-// Give one walk a consistent view without delaying file edits until a timer fires.
+// One engine thread owns a registry. Profiles and packets can share a ListFile.
 thread_local! {
-    static LAST_SEARCH: Cell<u64> = const { Cell::new(0) };
+    static LAST_SCOPE: Cell<u64> = const { Cell::new(0) };
     static ACTIVE_SEARCH: Cell<u64> = const { Cell::new(0) };
+    #[cfg(windows)]
+    static ACTIVE_CAPTURE_BATCH: Cell<u64> = const { Cell::new(0) };
+}
+
+fn next_scope() -> u64 {
+    LAST_SCOPE.with(|last| {
+        let next = last.get().checked_add(1).unwrap_or(0);
+        if next != 0 {
+            last.set(next);
+        }
+        next
+    })
+}
+
+#[cfg(windows)]
+pub(super) struct CaptureReloadScope(u64);
+
+#[cfg(windows)]
+impl CaptureReloadScope {
+    pub(super) fn enter() -> Self {
+        Self(ACTIVE_CAPTURE_BATCH.replace(next_scope()))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CaptureReloadScope {
+    fn drop(&mut self) {
+        ACTIVE_CAPTURE_BATCH.set(self.0);
+    }
 }
 
 pub(super) struct ReloadScope(u64);
 
 impl ReloadScope {
     pub(super) fn enter() -> Self {
-        let next = LAST_SEARCH.with(|last| {
-            let next = last.get().checked_add(1).unwrap_or(0);
-            if next != 0 {
-                last.set(next);
-            }
-            next
-        });
-        Self(ACTIVE_SEARCH.replace(next))
+        #[cfg(windows)]
+        let batch = ACTIVE_CAPTURE_BATCH.get();
+        #[cfg(not(windows))]
+        let batch = 0;
+        let scope = if batch == 0 { next_scope() } else { batch };
+        Self(ACTIVE_SEARCH.replace(scope))
     }
 }
 
@@ -89,7 +115,7 @@ impl ListFile {
             #[cfg(target_pointer_width = "32")]
             _prefix_padding: [0; 4],
             filename_storage,
-            checked_in_search: Cell::new(0),
+            checked_in_scope: Cell::new(0),
         })
     }
 
@@ -229,7 +255,7 @@ unsafe extern "C" fn zapret_list_files_reset(registry: *const FileRegistry) {
         for file in &registry.0 {
             let file = unsafe { file.as_ref() };
             unsafe { file.stamp.get().write(Stamp::default()) };
-            file.checked_in_search.set(0);
+            file.checked_in_scope.set(0);
         }
     }
 }
@@ -310,7 +336,7 @@ unsafe extern "C" fn zapret_list_reload(
         return true;
     }
     let search = ACTIVE_SEARCH.get();
-    if search != 0 && unsafe { (*file).checked_in_search.get() } == search {
+    if search != 0 && unsafe { (*file).checked_in_scope.get() } == search {
         return true;
     }
     let mut current = Stamp::default();
@@ -319,7 +345,7 @@ unsafe extern "C" fn zapret_list_reload(
     }
     let stamp = unsafe { (*file).stamp.get() };
     if unsafe { *stamp } == current {
-        unsafe { (*file).checked_in_search.set(search) };
+        unsafe { (*file).checked_in_scope.set(search) };
         return true;
     }
     if !unsafe { probe(filename, kind) } {
@@ -336,7 +362,7 @@ unsafe extern "C" fn zapret_list_reload(
         return false;
     }
     unsafe { stamp.write(current) };
-    unsafe { (*file).checked_in_search.set(search) };
+    unsafe { (*file).checked_in_scope.set(search) };
     true
 }
 
@@ -361,12 +387,13 @@ mod tests {
     thread_local! {
         static CALLS: Cell<usize> = const { Cell::new(0) };
         static AVAILABLE: Cell<bool> = const { Cell::new(true) };
+        static MODIFIED: Cell<i64> = const { Cell::new(1) };
     }
     unsafe extern "C" fn stamp(_: *const c_char, out: *mut Stamp, _: *const c_char) -> bool {
         CALLS.set(CALLS.get() + 1);
         unsafe {
             out.write(Stamp {
-                seconds: 1,
+                seconds: MODIFIED.get(),
                 ..Stamp::default()
             })
         };
@@ -414,5 +441,47 @@ mod tests {
         reload();
         reload();
         assert_eq!(CALLS.get(), 6);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_batch_shares_successful_reads_and_rechecks_on_next_batch() {
+        let file = ListFile::try_new(Some(c"list.txt")).unwrap();
+        let _files = FileRegistry(vec![file]);
+        let search = || {
+            let _search = ReloadScope::enter();
+            let mut changed = false;
+            unsafe {
+                assert!(zapret_list_reload(
+                    file.as_ptr(),
+                    &mut changed,
+                    c"hostlist".as_ptr(),
+                    stamp,
+                    readable,
+                    append,
+                ));
+            }
+            changed
+        };
+
+        {
+            let _batch = CaptureReloadScope::enter();
+            AVAILABLE.set(false);
+            assert!(!search());
+            AVAILABLE.set(true);
+            assert!(search());
+            MODIFIED.set(2);
+            assert!(!search());
+            assert_eq!(CALLS.get(), 2);
+        }
+        {
+            let _batch = CaptureReloadScope::enter();
+            assert!(search());
+            assert!(!search());
+            assert_eq!(CALLS.get(), 3);
+        }
+        MODIFIED.set(3);
+        assert!(search());
+        assert_eq!(CALLS.get(), 4);
     }
 }

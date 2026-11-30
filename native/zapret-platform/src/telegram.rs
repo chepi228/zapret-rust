@@ -281,7 +281,16 @@ fn config_hash(config: &Value) -> Result<String> {
 }
 pub(crate) fn run_core(path: &Path, expected_hash: &str) -> Result<()> {
     let config = load_core_config(path, expected_hash)?;
-    telegram_core::run(config)
+    let Ok(identity) = crate::process_identity(std::process::id()) else {
+        return telegram_core::run(config);
+    };
+    let report = path.with_file_name("route-metrics.json");
+    let sink = std::sync::Arc::new(move |mut data: Value| {
+        data["pid"] = json!(identity.pid);
+        data["process_created"] = json!(identity.created_filetime);
+        atomic_write(&report, &serde_json::to_vec(&data)?)
+    });
+    telegram_core::run_with_metrics(config, Some(sink))
 }
 fn load_core_config(path: &Path, expected_hash: &str) -> Result<telegram_core::Config> {
     let value: Value = serde_json::from_slice(&read_limited(path, 65536)?)?;
@@ -715,7 +724,23 @@ pub(crate) fn media_check(root: &Path) -> Result<Value> {
         config["port"] == state["active_port"],
         "Порт работающего моста изменился"
     );
-    telegram_core::check_media(telegram_core::Config::from_value(&config)?)
+    let mut result = telegram_core::check_media(telegram_core::Config::from_value(&config)?)?;
+    let metric_path = path.with_file_name("route-metrics.json");
+    let current = inspect(root, false)?;
+    if current["running"] == true
+        && current["current"] == true
+        && current["process"] == state["process"]
+        && let Some(data) = read_limited(&metric_path, 32 * 1024)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        && data["schema"] == 1
+        && data["pid"] == current["process"]["pid"]
+        && data["process_created"] == current["process"]["created_filetime"]
+        && data["rows"].is_array()
+    {
+        result["route_metrics"] = data;
+    }
+    Ok(result)
 }
 fn inspect(root: &Path, strict: bool) -> Result<Value> {
     let config = read_config(root, false, &json!({}))?;

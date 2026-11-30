@@ -468,7 +468,7 @@ fn compose_from_inputs(
             game_protocols.udp.then(|| settings.get("gameudp")),
         ),
     ] {
-        let ports = match extra {
+        let ports = match extra.filter(|_| !settings.service_capture()) {
             Some(extra) if builtin => crate::capture::merged_ports(ports, extra)?,
             Some(extra) => format!("{ports},{extra}"),
             None => ports.to_owned(),

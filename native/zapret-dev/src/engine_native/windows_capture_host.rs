@@ -77,6 +77,7 @@ struct Batch {
     length: usize,
     count: u32,
     error: u32,
+    timing: *mut c_void,
 }
 
 #[repr(C)]
@@ -127,7 +128,8 @@ const _: () = {
     assert!(offset_of!(Address, interface) == 16 && offset_of!(Address, sub_interface) == 20);
     assert!(size_of::<Interface>() == 12 && size_of::<Observation>() == 16);
     assert!(size_of::<Plan>() == 3 * pointer && size_of::<PacketOps>() == 3 * pointer);
-    assert!(size_of::<Batch>() == pointer + 8 && size_of::<CaptureOps>() == 13 * pointer);
+    assert!(size_of::<Batch>() == 2 * pointer + 8 && size_of::<CaptureOps>() == 13 * pointer);
+    assert!(offset_of!(Batch, timing) == pointer + 8);
     assert!(size_of::<ActivateOps>() == 4 * pointer && size_of::<Params>() == LAYOUT.size);
     assert!(
         offset_of!(Params, intercept) == LAYOUT.intercept

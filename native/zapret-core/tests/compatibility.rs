@@ -281,6 +281,42 @@ fn selected_games_use_only_their_own_lists_on_game_ports() {
 }
 
 #[test]
+fn service_capture_only_changes_driver_port_selection() {
+    let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut settings = Settings::default();
+    settings.set("game", "selected").unwrap();
+    settings.set("gameapps", "NBA2K27").unwrap();
+    let options = ComposeOptions {
+        no_auto: true,
+        persistence: false,
+        ..Default::default()
+    };
+    let before = compose(&pkg, &settings, &options).unwrap();
+    settings.set("gamecapture", "services").unwrap();
+    let narrow = compose(&pkg, &settings, &options).unwrap();
+    for (wide, narrow) in before.iter().zip(&narrow) {
+        if let Some(ports) = narrow.strip_prefix("--wf-tcp-out=") {
+            assert!(wide.starts_with("--wf-tcp-out="));
+            assert!(zapret_core::port_in_list(443, ports));
+            assert!(zapret_core::port_in_list(8443, ports));
+            assert!(!zapret_core::port_in_list(27015, ports));
+        } else if let Some(ports) = narrow.strip_prefix("--wf-udp-out=") {
+            assert!(wide.starts_with("--wf-udp-out="));
+            assert!(zapret_core::port_in_list(50000, ports));
+            assert!(!zapret_core::port_in_list(27015, ports));
+        } else {
+            assert_eq!(wide, narrow);
+        }
+    }
+    assert_eq!(before.len(), narrow.len());
+    assert_ne!(before, narrow);
+    assert!(settings.set("gamecapture", "invalid").is_err());
+    settings.set("gamecapture", "configured").unwrap();
+    assert_eq!(compose(&pkg, &settings, &options).unwrap(), before);
+    assert!(!settings.values.contains_key("gamecapture"));
+}
+
+#[test]
 fn low_latency_profiles_only_capture_game_ports_for_enabled_transports() {
     let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut settings = Settings::default();

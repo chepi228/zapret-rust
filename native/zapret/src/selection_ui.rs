@@ -50,6 +50,9 @@ pub fn primary_frame(report: &Value, viewport: Viewport) -> Frame {
     if let Some(reason) = report["decision_reason"].as_str() {
         frame.row(reason, Tone::Text);
     }
+    for line in crate::selection::current::result_lines(report, best) {
+        frame.row(&line, Tone::Text);
+    }
     if let Some(reason) = speed_reason(report) {
         frame.row(&reason, Tone::Good);
     }
@@ -553,6 +556,9 @@ fn compact_result(
     frame.row(&format!(" {status}: {}", name(report, primary)), tone);
     network_summary(&mut frame, report);
     media_summary(&mut frame, report);
+    for line in crate::selection::current::result_lines(report, primary) {
+        frame.row(&line, Tone::Text);
+    }
     if let Some(reason) = report["decision_reason"].as_str() {
         frame.row(reason, Tone::Text);
     }
@@ -819,8 +825,30 @@ fn ranking_frame(
         );
     }
     let has_counts = report["availability"].is_object();
+    if let Some(phase) = report["phase_times"].get("quick-screen") {
+        let seconds = |key: &str| points(phase[key].as_f64().unwrap_or_default() / 1000.);
+        frame.row(
+            &format!(
+                " Короткий отбор · запуск {} с · первые запросы {} с · повторы {} с",
+                seconds("launch_ms"),
+                seconds("first_pass_ms"),
+                seconds("retry_pass_ms")
+            ),
+            Tone::Secondary,
+        );
+        let timeouts = phase["timeout_requests"].as_u64().unwrap_or_default();
+        if timeouts > 0 {
+            frame.row(&format!(" Таймаутов {timeouts} · суммарное ожидание по запросам {} с (часть шла параллельно)",
+                seconds("timeout_occupied_ms")), Tone::Secondary);
+        }
+    }
     network_summary(&mut frame, report);
     media_summary(&mut frame, report);
+    for line in
+        crate::selection::current::result_lines(report, report["primary"].as_str().unwrap_or(best))
+    {
+        frame.row(&line, Tone::Text);
+    }
     if let Some(reason) = report["decision_reason"].as_str() {
         frame.row(reason, Tone::Text);
     }
@@ -1171,7 +1199,14 @@ fn network_summary(frame: &mut Frame, report: &Value) {
         );
     } else if report["network_recovery"]["restarted"] == true {
         frame.row(
-            " После восстановления подключения все замеры выполнены заново.",
+            if report["network_recovery"]["suspended_ms"]
+                .as_u64()
+                .is_some()
+            {
+                " После выхода Windows из сна все замеры выполнены заново."
+            } else {
+                " После восстановления подключения все замеры выполнены заново."
+            },
             Tone::Text,
         );
     }

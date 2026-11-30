@@ -13,6 +13,7 @@ mod ring_bundle;
 mod selection;
 mod settings;
 mod strategy;
+pub mod third_party;
 
 pub use addresses::connection_addresses;
 pub use capture::*;

@@ -14,6 +14,9 @@ mod console;
 mod menu;
 #[path = "../src/presentation.rs"]
 mod presentation;
+#[allow(dead_code)]
+#[path = "../src/required_actions.rs"]
+mod required_actions;
 
 use anyhow::{Context, Result, bail, ensure};
 use cli::Action;
@@ -119,6 +122,15 @@ impl App {
                     "compare_a":config.compare_a,"compare_b":config.compare_b
                 }),
             ),
+            Action::CheckCurrent => event("check-current", json!({})),
+            Action::RequiredActions { actions, clear } => {
+                event("required-actions", json!({"actions":actions,"clear":clear}))
+            }
+            Action::YoutubeCheck { extended, height } => event(
+                "youtube-check",
+                json!({"extended":extended,"height":height}),
+            ),
+            Action::Scenario { action } => event("scenario", json!({"action":action})),
             Action::Telegram { action, port } => {
                 event(&format!("telegram-{action}"), json!({"port":port}));
                 match action.as_str() {

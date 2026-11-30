@@ -211,7 +211,7 @@ async fn download(config: &Config, bot: &Bot, home: i16, client: &mut Client) ->
             }
             _ => None,
         })
-        .min_by_key(|d| d.size)
+        .max_by_key(|d| d.size)
         .context("В тестовом наборе нет небольшого WebP")?;
     let dc = i16::try_from(doc.dc_id)?;
     ensure!((1..=5).contains(&dc), "Неверный медиа-DC");
@@ -230,31 +230,70 @@ async fn download(config: &Config, bot: &Bot, home: i16, client: &mut Client) ->
             ))
             .await?;
     }
-    let location = tl::types::InputDocumentFileLocation {
+    let location: tl::enums::InputFileLocation = tl::types::InputDocumentFileLocation {
         id: doc.id,
         access_hash: doc.access_hash,
         file_reference: doc.file_reference,
         thumb_size: String::new(),
     }
     .into();
-    let request = tl::functions::upload::GetFile {
-        precise: false,
-        cdn_supported: false,
-        location,
-        offset: 0,
-        limit: LIMIT,
+    let started = Instant::now();
+    let transfer = async {
+        let mut bytes = Vec::with_capacity(doc.size as usize);
+        let mut first_chunk_ms = None;
+        while bytes.len() < doc.size as usize {
+            const CHUNK: i32 = 4096;
+            let request = tl::functions::upload::GetFile {
+                precise: false,
+                cdn_supported: false,
+                location: location.clone(),
+                offset: i64::try_from(bytes.len())?,
+                limit: CHUNK,
+            };
+            let file = if dc == home && bytes.is_empty() {
+                media.invoke(&init(bot.app, request)).await?
+            } else {
+                media.invoke(&request).await?
+            };
+            let tl::enums::upload::File::File(file) = file else {
+                bail!("Файл перенаправлен в другой CDN")
+            };
+            let expected = (doc.size as usize - bytes.len()).min(CHUNK as usize);
+            ensure!(
+                file.bytes.len() == expected,
+                "Размер блока стикера не совпал"
+            );
+            first_chunk_ms.get_or_insert_with(|| started.elapsed().as_secs_f64() * 1000.);
+            bytes.extend(file.bytes);
+        }
+        let elapsed = started.elapsed();
+        validate_webp(&bytes, doc.size)?;
+        Ok::<_, anyhow::Error>((bytes, first_chunk_ms, elapsed))
     };
-    let file = if dc == home {
-        media.invoke(&init(bot.app, request)).await?
-    } else {
-        media.invoke(&request).await?
+    // The regular DC echoes a read-only protocol ping while the separate media client transfers.
+    let ping = async {
+        let id = 42;
+        let begin = Instant::now();
+        let response = timeout(
+            Duration::from_secs(5),
+            client.invoke(&tl::functions::Ping { ping_id: id }),
+        )
+        .await;
+        let rtt = begin.elapsed().as_secs_f64() * 1000.;
+        match response {
+            Ok(Ok(tl::enums::Pong::Pong(reply))) if reply.ping_id == id => {
+                json!({"state":"ok","rtt_ms":rtt})
+            }
+            _ => json!({"state":"unavailable"}),
+        }
     };
-    let tl::enums::upload::File::File(file) = file else {
-        bail!("Файл перенаправлен в другой CDN")
-    };
-    validate_webp(&file.bytes, doc.size)?;
+    let (file, regular) = tokio::join!(transfer, ping);
+    let (bytes, first_chunk_ms, elapsed) = file?;
     Ok(
-        json!({"state":"ok","dc":dc,"bytes":file.bytes.len(),"sha256":zapret_core::sha256(&file.bytes),"sticker_set":STICKERS}),
+        json!({"state":"ok","dc":dc,"bytes":bytes.len(),"sha256":zapret_core::sha256(&bytes),"sticker_set":STICKERS,
+            "first_chunk_ms":first_chunk_ms,"elapsed_ms":elapsed.as_secs_f64()*1000.,
+            "bytes_per_second":bytes.len() as f64/elapsed.as_secs_f64().max(0.000001),
+            "chunk_size":4096,"regular_rpc_during_transfer":regular}),
     )
 }
 fn validate_webp(data: &[u8], size: i64) -> Result<()> {

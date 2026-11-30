@@ -64,7 +64,7 @@ impl ContextRun<'_> {
                 .any(|adapter| adapter["up"] == true && adapter["tun"] == true),
             "Поднялся VPN-туннель"
         );
-        crate::ensure_snapshot_current(self.snapshot)?;
+        crate::ensure_snapshot_current(self.snapshot, true)?;
         let network = self.app.platform("network", json!({}))?;
         ensure!(
             network["known"] == true && network["key"] == self.network,

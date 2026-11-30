@@ -1,6 +1,7 @@
 //! Scheduling and packet dispatch for the native Windows engine.
 #[cfg(windows)]
 mod diagnostics;
+pub(super) mod performance;
 
 use crate::packet_policy::{VERDICT_MASK, VERDICT_MODIFY, VERDICT_PASS};
 use std::{collections::TryReserveError, ffi::c_void};
@@ -69,6 +70,8 @@ pub(super) struct Batch {
     pub(super) length: usize,
     pub(super) count: u32,
     pub(super) error: u32,
+    // Optional trace storage owned by this capture thread until receive returns.
+    pub(super) timing: *mut performance::ReceiveTiming,
 }
 
 #[repr(u32)]
@@ -125,6 +128,7 @@ unsafe extern "C-unwind" fn zapret_capture_loop(
         return ERROR_NOT_ENOUGH_MEMORY;
     };
     let report = ops.report;
+    let mut trace = performance::Trace::register();
     (ops.register_signals)();
     loop {
         if !(ops.network_ready)() {
@@ -159,6 +163,7 @@ unsafe extern "C-unwind" fn zapret_capture_loop(
                 length: packets.len(),
                 count: ADDRESS_CAPACITY,
                 error: 0,
+                timing: trace.before_receive(),
             };
             // The adapter owns the matching address records. All overlapped
             // writes finish before it returns, so the byte buffer can be reused.
@@ -181,7 +186,9 @@ unsafe extern "C-unwind" fn zapret_capture_loop(
                 }
                 _ => return batch.error,
             }
+            let measuring = trace.received();
             (ops.prepare)();
+            trace.prepared();
             let Some(data) = packets.get_mut(..batch.length) else {
                 report(
                     Event::InvalidBatch as u32,
@@ -201,8 +208,32 @@ unsafe extern "C-unwind" fn zapret_capture_loop(
                 return ERROR_INVALID_DATA;
             }
             // The successful receive initialized exactly batch.count addresses.
-            unsafe {
-                dispatch(ops, addresses, data, batch.count, &mut modified, &mut id);
+            if measuring {
+                trace.batch(batch.count);
+                unsafe {
+                    dispatch::<true>(
+                        ops,
+                        addresses,
+                        data,
+                        batch.count,
+                        &mut modified,
+                        &mut id,
+                        &mut trace,
+                    )
+                };
+                trace.publish();
+            } else {
+                unsafe {
+                    dispatch::<false>(
+                        ops,
+                        addresses,
+                        data,
+                        batch.count,
+                        &mut modified,
+                        &mut id,
+                        &mut trace,
+                    )
+                };
             }
         }
     }
@@ -215,14 +246,18 @@ fn buffer(length: usize) -> Result<Vec<u8>, TryReserveError> {
     Ok(data)
 }
 
-unsafe fn dispatch(
+unsafe fn dispatch<const MEASURE: bool>(
     ops: &CaptureOps,
     addresses: *const c_void,
     mut data: &mut [u8],
     count: u32,
     modified: &mut [u8],
     id: &mut u32,
+    trace: &mut performance::Trace,
 ) {
+    // A successful file stamp check can serve all profile walks in this
+    // received batch. The next batch and explicit reloads check fresh stamps.
+    let _lists = (count > 1).then(crate::list_registry::CaptureReloadScope::enter);
     let report = ops.report;
     for index in 0..count {
         let ipv6 = unsafe { (ops.ipv6)(addresses, index) };
@@ -233,9 +268,17 @@ unsafe fn dispatch(
                 Event::InvalidIpv4
             };
             report(event as u32, *id, 0, 0);
+            if MEASURE {
+                trace.invalid += u64::from(count - index);
+            }
             break;
         };
         let mut length = modified.len();
+        let process_start = if MEASURE && trace.sample_process() {
+            performance::counter()
+        } else {
+            0
+        };
         let verdict = unsafe {
             (ops.process)(
                 addresses,
@@ -248,6 +291,11 @@ unsafe fn dispatch(
                 modified.as_mut_ptr(),
                 &mut length,
             )
+        };
+        let process_end = if process_start > 0 {
+            performance::counter()
+        } else {
+            0
         };
         let outbound: Option<&[u8]> = match verdict & VERDICT_MASK {
             VERDICT_PASS => {
@@ -270,8 +318,50 @@ unsafe fn dispatch(
             }
         };
         if let Some(bytes) = outbound {
-            if !unsafe { (ops.send)(addresses, index, bytes.as_ptr(), bytes.len()) } {
+            let start = if MEASURE && trace.sample_next_return() {
+                performance::counter()
+            } else {
+                0
+            };
+            let sent = unsafe { (ops.send)(addresses, index, bytes.as_ptr(), bytes.len()) };
+            if MEASURE {
+                if sent {
+                    if start > 0 {
+                        let end = performance::counter();
+                        // WinDivert NETWORK records are 80 bytes, beginning with a signed QPC timestamp.
+                        let stamp = unsafe {
+                            addresses
+                                .cast::<u8>()
+                                .add(index as usize * 80)
+                                .cast::<i64>()
+                                .read_unaligned()
+                        };
+                        trace.timing(performance::ReturnTiming {
+                            capture: stamp,
+                            process_start,
+                            process_end,
+                            send_start: start,
+                            send_end: end,
+                            index,
+                        });
+                    }
+                    if verdict & VERDICT_MASK == VERDICT_PASS {
+                        trace.passed += 1;
+                    } else {
+                        trace.modified += 1;
+                    }
+                } else {
+                    trace.send_errors += 1;
+                }
+            }
+            if !sent {
                 report(Event::SendFailed as u32, *id, bytes.len(), 0);
+            }
+        } else if MEASURE {
+            if verdict & VERDICT_MASK == VERDICT_MODIFY {
+                trace.invalid += 1;
+            } else {
+                trace.dropped += 1;
             }
         }
         data = rest;

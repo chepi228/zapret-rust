@@ -24,6 +24,7 @@ use zapret_core::{
 use zapret_net::{Job, ProbeMode};
 use zapret_platform::{ControlGuard, OwnedChild, RunOptions};
 
+pub(crate) mod current;
 mod endpoints;
 pub(crate) mod families;
 mod gains;
@@ -471,6 +472,18 @@ fn convert(target: &Target, value: Value, started: chrono::DateTime<Utc>) -> Res
     })
 }
 
+#[derive(Default, Serialize)]
+struct PhaseTimes {
+    first_pass_ms: f64,
+    first_pass_parallel_peak: usize,
+    retry_pass_ms: f64,
+    retry_pause_ms: f64,
+    retry_parallel_peak: usize,
+    launch_ms: f64,
+    timeout_requests: usize,
+    timeout_occupied_ms: f64,
+}
+
 struct RunContext<'a> {
     app: &'a App,
     snapshot: &'a Snapshot,
@@ -479,6 +492,7 @@ struct RunContext<'a> {
     failed_profiles: &'a RefCell<BTreeMap<String, String>>,
     sampled_batches: &'a Cell<usize>,
     expanded_batches: &'a Cell<usize>,
+    phases: RefCell<BTreeMap<String, PhaseTimes>>,
     native_hash: &'a str,
     journal: PathBuf,
     deadline: Option<Instant>,
@@ -487,6 +501,15 @@ struct RunContext<'a> {
     details: bool,
 }
 impl RunContext<'_> {
+    fn record_phase(&self, stage: &str, update: impl FnOnce(&mut PhaseTimes)) {
+        update(
+            self.phases
+                .borrow_mut()
+                .entry(stage.to_owned())
+                .or_default(),
+        );
+    }
+
     fn candidate<T>(&self, id: &str, primary: &str, result: Result<T>) -> Result<Option<T>> {
         optional_candidate(id, primary, result, |reason| {
             self.check_current(true)?;
@@ -512,7 +535,7 @@ impl RunContext<'_> {
             game_snapshot(self.app)?.is_subset(self.approved_games),
             "Во время измерения запущена новая игра"
         );
-        crate::ensure_snapshot_current(self.snapshot)?;
+        crate::ensure_snapshot_current(self.snapshot, fresh)?;
         self.network_monitor.check(self.app, &self.journal, fresh)
     }
 }
@@ -587,17 +610,45 @@ fn read_measurement_network(
     Ok(value)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeWidth {
+    Fixed(usize),
+    AdaptiveMain,
+}
+
+impl ProbeWidth {
+    fn parallel(self) -> usize {
+        match self {
+            Self::Fixed(limit) => limit,
+            Self::AdaptiveMain => TestArgs::MAIN_FIRST_PARALLEL,
+        }
+    }
+}
+
+impl From<usize> for ProbeWidth {
+    fn from(limit: usize) -> Self {
+        Self::Fixed(limit)
+    }
+}
+
 fn probe_batch(
     context: &RunContext<'_>,
     targets: &[Target],
-    parallel: usize,
+    width: impl Into<ProbeWidth>,
     timeout_ms: u64,
     engine: &mut Option<OwnedChild>,
     metadata: &Value,
     attempt: usize,
 ) -> Result<Vec<Row>> {
     context.assert_current()?;
-    let deadline = batch_budget(targets.len(), parallel, timeout_ms)?;
+    let batch_clock = Instant::now();
+    let width = width.into();
+    let parallel = width.parallel();
+    let budget_parallel = match width {
+        ProbeWidth::Fixed(limit) => limit,
+        ProbeWidth::AdaptiveMain => TestArgs::QUICK_PARALLEL,
+    };
+    let deadline = batch_budget(targets.len(), budget_parallel, timeout_ms)?;
     let mut input = Vec::new();
     let control = metadata["Stage"]
         .as_str()
@@ -609,15 +660,22 @@ fn probe_batch(
     let executable = std::env::current_exe()?;
     let started = Utc::now();
     let batch_started = zapret_platform::monotonic_ms()?;
+    let mut worker_args = vec![
+        "probe".into(),
+        "--parallel".into(),
+        parallel.to_string().into(),
+        "--deadline-ms".into(),
+        deadline.to_string().into(),
+    ];
+    if width == ProbeWidth::AdaptiveMain {
+        worker_args.extend([
+            "--unpinned-limit".into(),
+            TestArgs::MAIN_UNPINNED_PARALLEL.to_string().into(),
+        ]);
+    }
     let mut worker = OwnedChild::spawn(
         &executable,
-        &[
-            "probe".into(),
-            "--parallel".into(),
-            parallel.to_string().into(),
-            "--deadline-ms".into(),
-            deadline.to_string().into(),
-        ],
+        &worker_args,
         &RunOptions {
             cwd: Some(context.snapshot.root().into()),
             timeout: Duration::from_millis(deadline + 5000),
@@ -631,10 +689,13 @@ fn probe_batch(
     let mut progress_at = Instant::now();
     while worker.is_running()? {
         interrupt::check()?;
-        engine_alive(engine)?;
         if checked.elapsed() >= Duration::from_secs(1) {
             context.assert_current()?;
             checked = Instant::now();
+        }
+        if let Err(error) = engine_alive(engine) {
+            context.network_monitor.check_resume(&context.journal)?;
+            return Err(error);
         }
         if progress_at.elapsed() >= Duration::from_secs(5) {
             crate::selection_ui::detail(
@@ -650,7 +711,9 @@ fn probe_batch(
         }
         worker.wait_for_exit(Duration::from_millis(20))?;
     }
-    let output = worker.finish()?;
+    let output = worker.finish();
+    context.network_monitor.check_resume(&context.journal)?;
+    let output = output?;
     ensure!(
         !output.timed_out && !output.output_truncated && output.exit_code == 0,
         "Worker не завершил пакет\n{}",
@@ -667,6 +730,11 @@ fn probe_batch(
     for row in &rows {
         let mut record = metadata.clone();
         record["Attempt"] = json!(attempt);
+        record["Parallel"] = json!(parallel);
+        record["TimeoutMs"] = json!(timeout_ms);
+        if width == ProbeWidth::AdaptiveMain {
+            record["UnpinnedParallel"] = json!(TestArgs::MAIN_UNPINNED_PARALLEL);
+        }
         record["ObservedUtc"] = json!(Utc::now().to_rfc3339());
         let object = record
             .as_object_mut()
@@ -680,6 +748,22 @@ fn probe_batch(
         journal.append(&record)?;
     }
     drop(journal);
+    context.record_phase(metadata["Stage"].as_str().unwrap_or("probe"), |times| {
+        let elapsed = batch_clock.elapsed().as_secs_f64() * 1000.;
+        if attempt == 1 {
+            times.first_pass_ms += elapsed;
+            times.first_pass_parallel_peak = times
+                .first_pass_parallel_peak
+                .max(parallel.min(targets.len()));
+        } else {
+            times.retry_pass_ms += elapsed;
+            times.retry_parallel_peak = times.retry_parallel_peak.max(parallel.min(targets.len()));
+        }
+        for row in rows.iter().filter(|r| r.termination == "Timeout") {
+            times.timeout_requests += 1;
+            times.timeout_occupied_ms += row.total_ms;
+        }
+    });
     context.assert_current()?;
     engine_alive(engine)?;
     Ok(rows)
@@ -1177,15 +1261,35 @@ fn accept_candidate(
     Ok(None)
 }
 
+fn quick_retry_timeout_identity(arguments: &TestArgs) -> String {
+    arguments
+        .quick_retry_timeout_ms()
+        .map_or_else(String::new, |ms| format!("\nquick-retry-timeout-v1:{ms}"))
+}
+
 fn learning_key(
     context: &zapret_core::TestResultContext,
     arguments: &TestArgs,
     targets: &[Target],
 ) -> Result<String> {
     let retry_parallel = arguments.retry_parallel();
+    let adaptive = arguments
+        .adaptive_retry_parallel()
+        .map_or(String::new(), |cap| format!("\nadaptive-retries-v2:{cap}"));
+    let timeout = quick_retry_timeout_identity(arguments);
+    let first_pass = if arguments.adaptive_first_pass() {
+        format!(
+            "\nadaptive-main-v1:{}/{}\n{PRIMARY_CONTROL_RECHECK}",
+            TestArgs::MAIN_FIRST_PARALLEL,
+            TestArgs::MAIN_UNPINNED_PARALLEL
+        )
+    } else {
+        String::new()
+    };
+    let pruning = quick::RETRY_PRUNING;
     Ok(sha256(
         format!(
-            "native-quick-learning-v1-connect-v4\n{}\n{}\n{}\n{}\n{retry_parallel}\n{}",
+            "native-quick-learning-v1-connect-v4\n{}\n{}\n{}\n{}\n{retry_parallel}\n{}{adaptive}{timeout}{first_pass}\n{pruning}",
             context.network_key,
             context.inputs_hash,
             arguments.timeout_ms,
@@ -1455,6 +1559,7 @@ fn reset_trial_autolist(root: &Path) -> Result<()> {
     atomic_write(&root.join("lists/autohostlist.txt"), &seed)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measured(
     context: &RunContext<'_>,
     targets: &[Target],
@@ -1463,50 +1568,106 @@ fn measured(
     metadata: &Value,
     clean: &BTreeMap<String, f64>,
     hopeless: &BTreeSet<String>,
+    width: ProbeWidth,
 ) -> Result<(Vec<Row>, bool)> {
-    let parallel = arguments.parallel();
+    let rows = first_pass(context, targets, arguments, engine, metadata, width)?;
+    let plan = retries::Plan::new(
+        &rows,
+        clean,
+        hopeless,
+        arguments.retry_parallel() < arguments.parallel(),
+    );
+    finish_measurement(
+        context, targets, arguments, engine, metadata, clean, rows, plan,
+    )
+}
+
+fn first_pass(
+    context: &RunContext<'_>,
+    targets: &[Target],
+    arguments: &TestArgs,
+    engine: &mut Option<OwnedChild>,
+    metadata: &Value,
+    width: ProbeWidth,
+) -> Result<Vec<Row>> {
     crate::selection_ui::detail(
         context.app,
         arguments.details,
         &format!(
             "  Первый проход: {} адресов, одновременно {}.",
             targets.len(),
-            parallel
+            width.parallel()
         ),
     )?;
-    let mut rows = probe_batch(
+    probe_batch(
         context,
         targets,
-        parallel,
+        width,
         arguments.timeout_ms,
         engine,
         metadata,
         1,
-    )?;
-    let plan = retries::Plan::new(
-        &rows,
-        clean,
-        hopeless,
-        arguments.retry_parallel() < parallel,
-    );
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_measurement(
+    context: &RunContext<'_>,
+    targets: &[Target],
+    arguments: &TestArgs,
+    engine: &mut Option<OwnedChild>,
+    metadata: &Value,
+    clean: &BTreeMap<String, f64>,
+    mut rows: Vec<Row>,
+    plan: retries::Plan,
+) -> Result<(Vec<Row>, bool)> {
     let mut eligible = rows.iter().all(|row| {
         matches!(row.state.as_str(), "OK" | "FAIL" | "FREEZE")
             && !row.flaky
             && (row.group != "Clean" || row.meets_baseline(clean.get(&row.name).copied()))
     });
     if !plan.first.is_empty() {
+        let stage = metadata["Stage"].as_str().unwrap_or("probe");
         let retry_parallel = arguments.retry_parallel();
+        let retry_timeout = retries::timeout_for_batch(
+            arguments,
+            stage,
+            &plan,
+            &rows,
+            engine.is_some().then_some(clean),
+        );
+        let adaptive = if engine.is_some()
+            && plan.sampled.is_empty()
+            && matches!(stage, "main" | "quick-screen")
+        {
+            arguments.adaptive_retry_parallel()
+        } else {
+            None
+        };
         let mut batch = |keys: &BTreeSet<String>| {
             let requests = targets
                 .iter()
                 .filter(|t| keys.contains(&t.key()))
                 .cloned()
                 .collect::<Vec<_>>();
+            let width = adaptive.map_or(retry_parallel, |cap| {
+                retries::parallel_for_batch(&requests, &rows, clean, retry_parallel, cap)
+            });
+            crate::selection_ui::detail(
+                context.app,
+                arguments.details,
+                &format!(
+                    "  Повторная попытка: {} адресов, одновременно {}, ожидание {} мс.",
+                    requests.len(),
+                    width,
+                    retry_timeout
+                ),
+            )?;
             probe_batch(
                 context,
                 &requests,
-                retry_parallel,
-                arguments.timeout_ms,
+                width,
+                retry_timeout,
                 engine,
                 metadata,
                 2,
@@ -1517,16 +1678,11 @@ fn measured(
                 .sampled_batches
                 .set(context.sampled_batches.get() + 1);
         }
-        crate::selection_ui::detail(
-            context.app,
-            arguments.details,
-            &format!(
-                "  Повторная попытка: {} адресов, одновременно {}.",
-                plan.first.len(),
-                retry_parallel
-            ),
-        )?;
+        let pause = Instant::now();
         thread::sleep(Duration::from_millis(250));
+        context.record_phase(stage, |times| {
+            times.retry_pause_ms += pause.elapsed().as_secs_f64() * 1000.;
+        });
         let mut retry = batch(&plan.first)?;
         if plan.expand(&retry) {
             context
@@ -1573,8 +1729,12 @@ struct Trial {
     rows: Vec<Row>,
     eligible: bool,
     failures: Vec<String>,
+    recheck_controls: Vec<Target>,
     elapsed_ms: f64,
 }
+
+const PRIMARY_CONTROL_RECHECK: &str = "primary-control-recheck-v1";
+const PRIMARY_RECHECK_STAGE: &str = "primary-recheck";
 
 fn trial_order(targets: &[Target], baseline: &[Row], parallel: usize) -> Vec<Target> {
     let mut order = targets.to_vec();
@@ -1586,6 +1746,54 @@ fn trial_order(targets: &[Target], baseline: &[Row], parallel: usize) -> Vec<Tar
         });
     }
     order
+}
+
+fn profile_first_width(
+    arguments: &TestArgs,
+    targets: &[Target],
+    controls: &[Target],
+    before: &[Row],
+    clean: &BTreeMap<String, f64>,
+) -> ProbeWidth {
+    let ordinary = ProbeWidth::Fixed(arguments.parallel());
+    if !arguments.adaptive_first_pass() || targets.len() <= TestArgs::MAIN_FIRST_PARALLEL {
+        return ordinary;
+    }
+    let independent = controls
+        .iter()
+        .filter(|t| clean.contains_key(&t.name) && repeated_healthy_control(t, before, clean))
+        .filter_map(control_host)
+        .collect::<BTreeSet<_>>();
+    if independent.len() < 2 {
+        return ordinary;
+    }
+    // A larger window must still fit at most four queries to any named
+    // endpoint or verified IP. Destinations with live DNS use a separate limit.
+    let mut hosts = BTreeMap::new();
+    let mut peers = BTreeMap::new();
+    let mut pinned = 0;
+    for target in targets {
+        let Some(host) = hostname(&target.url) else {
+            return ordinary;
+        };
+        let count = hosts.entry(host).or_insert(0);
+        *count += 1;
+        if *count > TestArgs::QUICK_RETRY_PARALLEL {
+            return ordinary;
+        }
+        if let Some(peer) = target.peer {
+            let count = peers.entry(peer.ip().to_canonical()).or_insert(0);
+            *count += 1;
+            if *count > TestArgs::QUICK_RETRY_PARALLEL {
+                return ordinary;
+            }
+            pinned += 1;
+        }
+    }
+    if pinned < TestArgs::MAIN_FIRST_PARALLEL - TestArgs::MAIN_UNPINNED_PARALLEL {
+        return ordinary;
+    }
+    ProbeWidth::AdaptiveMain
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1602,7 +1810,13 @@ fn measure_profile(
     hopeless: &BTreeSet<String>,
 ) -> Result<Trial> {
     let start = Instant::now();
-    context.assert_current()?;
+    let rechecking = metadata["Stage"] == PRIMARY_RECHECK_STAGE;
+    context.check_current(rechecking)?;
+    let (before_phase, after_phase) = if rechecking {
+        ("primary-recheck-before", "primary-recheck-after")
+    } else {
+        ("before", "after")
+    };
     let mut info = metadata.clone();
     info["StrategyId"] = json!(strategy.id);
     info["StrategyHash"] = json!(strategy.fingerprint()?);
@@ -1612,18 +1826,20 @@ fn measure_profile(
     let (before, control_source) = match previous {
         Some(last) => (last.rows, Some(last.strategy)),
         None => (
-            controls(context, control_targets, arguments, &info, "before")?,
+            controls(context, control_targets, arguments, &info, before_phase)?,
             None,
         ),
     };
     // Fix the panel before the candidate starts. A failure appearing only
     // after the trial must remain visible, even if the spare later succeeds.
     let panel = controls_for_trial(control_targets, &before, clean);
+    let width = profile_first_width(arguments, targets, &panel, &before, clean);
     let replacement_controls = (panel
         .iter()
         .map(Target::key)
         .ne(control_targets.iter().take(3).map(Target::key)))
     .then(|| panel.iter().map(|t| t.name.clone()).collect());
+    let launch_clock = Instant::now();
     let child = launch(
         context,
         settings,
@@ -1631,15 +1847,52 @@ fn measure_profile(
         false,
         engine_budget(targets.len(), arguments, false)?,
     );
+    context.record_phase(
+        if rechecking {
+            PRIMARY_RECHECK_STAGE
+        } else {
+            "main"
+        },
+        |times| times.launch_ms += launch_clock.elapsed().as_secs_f64() * 1000.,
+    );
     let (rows, eligible) = run_trial(child, |engine| {
-        measured(context, targets, arguments, engine, &info, clean, hopeless)
+        measured(
+            context, targets, arguments, engine, &info, clean, hopeless, width,
+        )
     })?;
     let generation = context.network_monitor.generation();
-    let after = controls(context, control_targets, arguments, &info, "after")?;
+    let after = controls(context, control_targets, arguments, &info, after_phase)?;
+    if rechecking {
+        // Interface events can leave the connection unchanged. Verify the
+        // same network identity with fresh reads at both recheck boundaries.
+        context.check_current(true)?;
+    }
+    let current_generation = context.network_monitor.generation();
     let selected: BTreeSet<_> = panel.iter().map(Target::key).collect();
-    let failures = control_failures(&panel, &before, &after);
+    let mut failures = control_failures(&panel, &before, &after);
+    if rechecking
+        && failures.is_empty()
+        && !panel.iter().all(|target| {
+            repeated_healthy_control(target, &before, clean)
+                && repeated_healthy_control(target, &after, clean)
+                && rows.iter().any(|row| {
+                    row.key() == target.key()
+                        && row.tries == 1
+                        && !row.flaky
+                        && row.healthy_control(clean.get(&target.name).copied())
+                })
+        })
+    {
+        failures
+            .push("Контрольные адреса не подтвердились на всех этапах повторной проверки.".into());
+    }
+    let recheck_controls = if !rechecking && arguments.adaptive_first_pass() {
+        primary_recheck_controls(&panel, &before, &after, clean, &failures)
+    } else {
+        Vec::new()
+    };
     if let Some(generation) = generation
-        && context.network_monitor.generation() == Some(generation)
+        && current_generation == Some(generation)
         && failures.is_empty()
         && after
             .iter()
@@ -1659,6 +1912,7 @@ fn measure_profile(
         failures,
         control_source,
         replacement_controls,
+        recheck_controls,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.,
     })
 }
@@ -1668,26 +1922,58 @@ fn controls_for_trial(
     before: &[Row],
     clean: &BTreeMap<String, f64>,
 ) -> Vec<Target> {
-    let wanted = targets.len().min(3);
-    if targets.len() > wanted {
-        let healthy: Vec<_> = targets
-            .iter()
-            .filter(|target| {
-                let key = target.key();
-                let samples: Vec<_> = before.iter().filter(|r| r.key() == key).collect();
-                samples.len() == 2
-                    && samples
-                        .iter()
-                        .all(|r| r.healthy_control(clean.get(&target.name).copied()))
-            })
-            .take(wanted)
-            .cloned()
-            .collect();
-        if healthy.len() == wanted {
-            return healthy;
-        }
+    let healthy: Vec<_> = targets
+        .iter()
+        .filter(|target| repeated_healthy_control(target, before, clean))
+        .take(3)
+        .cloned()
+        .collect();
+    if healthy.len() >= 2 {
+        return healthy;
     }
-    targets.iter().take(wanted).cloned().collect()
+    targets.iter().take(3).cloned().collect()
+}
+
+fn primary_recheck_controls(
+    selected: &[Target],
+    before: &[Row],
+    after: &[Row],
+    clean: &BTreeMap<String, f64>,
+    failures: &[String],
+) -> Vec<Target> {
+    if selected.len() != 3
+        || failures.len() != 1
+        || !selected.iter().all(|target| {
+            clean.contains_key(&target.name) && repeated_healthy_control(target, before, clean)
+        })
+    {
+        return Vec::new();
+    }
+    let pair: Vec<_> = selected
+        .iter()
+        .filter(|target| repeated_healthy_control(target, after, clean))
+        .cloned()
+        .collect();
+    if pair.len() == 2 && control_failures(&pair, before, after).is_empty() {
+        return pair;
+    }
+    Vec::new()
+}
+
+fn repeated_healthy_control(
+    target: &Target,
+    before: &[Row],
+    clean: &BTreeMap<String, f64>,
+) -> bool {
+    let key = target.key();
+    let mut samples = before.iter().filter(|r| r.key() == key);
+    let limit = clean.get(&target.name).copied();
+    (&mut samples)
+        .take(2)
+        .filter(|row| row.healthy_control(limit))
+        .count()
+        == 2
+        && samples.next().is_none()
 }
 
 fn controls(
@@ -1991,6 +2277,13 @@ pub fn run(app: &App, arguments: &TestArgs) -> Result<Value> {
             && (1..=60000).contains(&arguments.timeout_ms),
         "Неверные параметры автоподбора"
     );
+    ensure!(
+        arguments.retry_timeout_ms.is_none_or(|timeout| {
+            (1..=arguments.timeout_ms).contains(&timeout)
+                && arguments.adaptive_retry_parallel().is_some()
+        }),
+        "Таймаут повтора должен укладываться в общий таймаут быстрого подбора"
+    );
     let settings = read_settings(&app.root)?;
     let targets = read_targets(&app.root, arguments)?;
     let native_hash = crate::controller_hash()?;
@@ -2061,7 +2354,11 @@ pub fn run(app: &App, arguments: &TestArgs) -> Result<Value> {
         };
         return Ok(
             json!({"schema":1,"policy":"native-quick-service-screen-v8","quick_screen_requested":!arguments.full && arguments.rounds==1 && arguments.compare_a.is_none() && arguments.compare_b.is_none(),"preferred_selection_policy":crate::selection_latency::POLICY,"context":local_context,"targets":targets,"strategies":plan.strategies,"deferred_history":plan.deferred,"queued_candidates":plan.queued,"latency_candidates":plan.latency_candidates,"lighter_candidate":plan.lighter_candidate,"strategy_families":families::catalog(&initial),"family_representatives":representatives,"settings":settings,
-            "rounds":arguments.rounds,"parallel":arguments.parallel(),"retry_parallel":arguments.retry_parallel(),"timeout_ms":arguments.timeout_ms,"report_only":arguments.report_only}),
+            "rounds":arguments.rounds,"parallel":arguments.parallel(),"retry_parallel":arguments.retry_parallel(),"adaptive_retry_parallel":arguments.adaptive_retry_parallel(),
+            "main_first_pass_parallel":arguments.adaptive_first_pass().then_some(TestArgs::MAIN_FIRST_PARALLEL),
+            "main_unpinned_parallel":arguments.adaptive_first_pass().then_some(TestArgs::MAIN_UNPINNED_PARALLEL),
+            "primary_control_recheck_policy":arguments.adaptive_first_pass().then_some(PRIMARY_CONTROL_RECHECK),
+            "quick_retry_timeout_ms":arguments.quick_retry_timeout_ms(),"timeout_ms":arguments.timeout_ms,"report_only":arguments.report_only}),
         );
     }
     interrupt::install()?;
@@ -2110,34 +2407,53 @@ pub fn run(app: &App, arguments: &TestArgs) -> Result<Value> {
         game_snapshot(app)?.is_subset(&approved_games),
         "После подтверждения запущена новая игра. Автоподбор отложен"
     );
+    let required_actions = crate::required_actions::required(&app.root)?;
     let mut restore = Restore {
         app,
         needed: was_running,
         approved_games: approved_games.clone(),
     };
+    let overall_clock = Instant::now();
     app.platform("stop", json!({"game_approved":true}))?;
     let mut result = network_monitor::run_with_recovery(
         &network,
-        || run_inner(app, arguments, &network, approved_games.clone()),
-        || app.platform("network", json!({"identity_only":true})),
         || {
+            run_inner(
+                app,
+                arguments,
+                &network,
+                approved_games.clone(),
+                &required_actions,
+            )
+        },
+        || app.platform("network", json!({"identity_only":true})),
+        |delay| {
             interrupt::check()?;
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(delay);
             interrupt::check()
         },
-        || {
+        |after_sleep| {
             crate::selection_ui::heading(
                 app,
-                "Прежнее подключение восстановилось. Начинаю подбор заново с замера без обхода.",
+                if after_sleep {
+                    "После сна подключение восстановилось. Начинаю новый замер без обхода."
+                } else {
+                    "Прежнее подключение восстановилось. Начинаю подбор заново с замера без обхода."
+                },
             )
         },
     );
     if let Ok(report) = &result {
         restore.needed |= selection_start_requested(arguments, report);
     }
+    let restore_clock = Instant::now();
+    let restore_requested = restore.needed;
     let restart = restore.finish();
+    let restore_ms = restore_clock.elapsed().as_secs_f64() * 1000.;
     if let Ok(report) = result.as_mut() {
         if report["protocol"] != "finalists-native-v1" {
+            report["run_through_restore_ms"] = json!(overall_clock.elapsed().as_secs_f64() * 1000.);
+            report["restore_ms"] = json!(restore_requested.then_some(restore_ms));
             let actual = read_settings(&app.root)?;
             reconcile_restart(
                 report,
@@ -2166,6 +2482,9 @@ pub fn run(app: &App, arguments: &TestArgs) -> Result<Value> {
             if restart.is_ok() {
                 report["telegram_media"] = app.platform("telegram-media",json!({})).unwrap_or_else(|e|
                     json!({"bridge":{"state":"unavailable","reason":format!("{e:#}")},"file":{"state":"unavailable","reason":"Состояние моста неизвестно"}}));
+            }
+            if let Err(error) = current::remember(&app.root, report) {
+                report["current_history_error"] = json!(format!("{error:#}"));
             }
             save_report(app, report)?;
         }
@@ -2219,12 +2538,14 @@ fn run_inner(
     arguments: &TestArgs,
     network: &Value,
     approved_games: BTreeSet<String>,
+    required_actions: &BTreeSet<crate::required_actions::RequiredAction>,
 ) -> Result<Value> {
     let network_key = network["key"]
         .as_str()
         .context("Неизвестен контекст сети")?
         .to_owned();
     let test_started = Instant::now();
+    let network_monitor = network_monitor::Monitor::new(network);
     let mut snapshot = Snapshot::package(&app.root)?;
     // Read the complete run from the pinned package, after acquiring control.
     // Prompts before the lock may have allowed another window to change inputs.
@@ -2244,7 +2565,6 @@ fn run_inner(
     let failed_profiles = RefCell::new(BTreeMap::new());
     let sampled_batches = Cell::new(0);
     let expanded_batches = Cell::new(0);
-    let network_monitor = network_monitor::Monitor::new(network);
     let context = RunContext {
         app,
         snapshot: &snapshot,
@@ -2253,6 +2573,7 @@ fn run_inner(
         failed_profiles: &failed_profiles,
         sampled_batches: &sampled_batches,
         expanded_batches: &expanded_batches,
+        phases: RefCell::default(),
         native_hash,
         journal: journal.clone(),
         deadline: if arguments.compare_a.is_some() || arguments.compare_b.is_some() {
@@ -2353,6 +2674,7 @@ fn run_inner(
     let mut skipped = Vec::new();
     let mut family_selection = None;
     let mut quick_screen = None;
+    let mut primary_control_recheck = None;
     let mut shared_controls = Vec::new();
     let mut control_substitutions = Vec::new();
     let mut strategy_quality = BTreeMap::<String, bool>::new();
@@ -2370,7 +2692,7 @@ fn run_inner(
         let RoundBaseline {
             rows: base,
             eligible: base_eligible,
-            controls: quick_controls,
+            controls: mut quick_controls,
             repeated,
         } = round_baseline(&targets, arguments.report_only, |again| {
             let mut baseline_meta = metadata.clone();
@@ -2390,6 +2712,7 @@ fn run_inner(
                 &baseline_meta,
                 &BTreeMap::new(),
                 &BTreeSet::new(),
+                arguments.parallel().into(),
             )
         })?;
         if repeated {
@@ -2427,6 +2750,9 @@ fn run_inner(
             let initial_panel = quick::panel(&round_targets, &table["0"], &[], &quick_controls);
             if initial_panel.len() * 2 < targets.len()
                 && initial_panel.iter().filter(|t| t.group == "Clean").count() >= 2
+                && initial_panel
+                    .iter()
+                    .any(|t| t.group != "Clean" || crate::selection_latency::steam_target(&t.name))
             {
                 if let Some(active) = candidates.iter().find(|s| s.id == primary_id) {
                     crate::selection_ui::heading(
@@ -2436,7 +2762,7 @@ fn run_inner(
                             active.display_name()
                         ),
                     )?;
-                    let trial = measure_profile(
+                    let mut trial = measure_profile(
                         &context,
                         &settings,
                         active,
@@ -2449,6 +2775,46 @@ fn run_inner(
                         &BTreeSet::new(),
                     )
                     .with_context(|| format!("При проверке текущей стратегии ALT{primary_id}"))?;
+                    let recheck_controls = std::mem::take(&mut trial.recheck_controls);
+                    if !recheck_controls.is_empty()
+                        && quick::panel(&round_targets, &table["0"], &trial.rows, &recheck_controls)
+                            .len()
+                            * 2
+                            < targets.len()
+                    {
+                        crate::selection_ui::progress(
+                            app,
+                            "Повторяю замер текущей стратегии с двумя подтверждёнными контрольными адресами.",
+                        )?;
+                        let mut recheck_metadata = metadata.clone();
+                        recheck_metadata["Stage"] = json!(PRIMARY_RECHECK_STAGE);
+                        let repeat = measure_profile(
+                            &context,
+                            &settings,
+                            active,
+                            &trial_targets,
+                            &recheck_controls,
+                            &mut None,
+                            arguments,
+                            &recheck_metadata,
+                            &clean,
+                            &BTreeSet::new(),
+                        )
+                        .with_context(|| {
+                            format!("При повторной проверке текущей стратегии ALT{primary_id}")
+                        })?;
+                        let recovered = repeat.failures.is_empty();
+                        primary_control_recheck = Some(json!({
+                            "strategy":primary_id,"initial_failures":trial.failures,
+                            "controls":recheck_controls.iter().map(Target::key).collect::<Vec<_>>(),
+                            "elapsed_ms":repeat.elapsed_ms,"recovered":recovered,"failures":repeat.failures,
+                        }));
+                        if recovered {
+                            control_targets = recheck_controls.clone();
+                            quick_controls = recheck_controls;
+                            trial = repeat;
+                        }
+                    }
                     short_targets =
                         quick::panel(&round_targets, &table["0"], &trial.rows, &quick_controls);
                     primary_trial = Some(trial);
@@ -2575,6 +2941,7 @@ fn run_inner(
                 replacement_controls,
                 failures,
                 elapsed_ms,
+                ..
             }) = context.candidate(&strategy.id, primary_id, result)?
             {
                 if let Some(controls) = replacement_controls {
@@ -2740,14 +3107,15 @@ fn run_inner(
     let best = qualified.first().unwrap_or(&sums[0]).clone();
     let history_context = sha256(
         format!(
-            "native-score-v3\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "native-score-v3\n{}\n{}\n{}\n{}\n{}\n{}\n{}{}",
             result_context.network_key,
             result_context.inputs_hash,
             serde_json::to_string(&targets)?,
             arguments.timeout_ms,
             arguments.parallel(),
             arguments.retry_parallel(),
-            arguments.full
+            arguments.full,
+            quick_retry_timeout_identity(arguments)
         )
         .as_bytes(),
     );
@@ -2856,12 +3224,22 @@ fn run_inner(
         }
     }
     let mut working_details = Vec::new();
+    let mut working_actions = Vec::new();
+    let final_actions = RefCell::new(Vec::new());
+    let action_restorations = RefCell::new(BTreeMap::<String, Vec<String>>::new());
     let network_metrics;
+    let phase_times;
+    let mut publish_ms = None;
     if !arguments.report_only && quality_ok {
         crate::selection_ui::heading(app, "Проверяю текущий рабочий режим перед применением…")?;
         let primary = settings.get("alt");
         let original_command = prepare_trial_command(&context, &settings, primary, true)?;
-        let mut reference_engine = Some(start_trial(snapshot.root(), &original_command, lifetime)?);
+        let final_lifetime = lifetime + current::final_extra_ms(required_actions);
+        let mut reference_engine = Some(start_trial(
+            snapshot.root(),
+            &original_command,
+            final_lifetime,
+        )?);
         let reference_result = measured(
             &context,
             &targets,
@@ -2870,7 +3248,22 @@ fn run_inner(
             &json!({"Schema":1,"RunId":run_id,"Stage":"working-reference","StrategyId":settings.get("alt")}),
             &baseline(&table["0"]),
             &BTreeSet::new(),
+            arguments.parallel().into(),
         );
+        let reference_result = reference_result.and_then(|value| {
+            working_actions = current::final_actions(
+                &context,
+                required_actions,
+                current::FinalProfile {
+                    settings: &settings,
+                    id: primary,
+                    command: &original_command,
+                    context: &result_context,
+                },
+                &mut reference_engine,
+            )?;
+            Ok(value)
+        });
         let (working_reference, _) = finish_trial(reference_engine, reference_result)?;
         working_details = probe_details(&working_reference);
         zapret_core::save_rank(snapshot.root(), &rank)?;
@@ -2893,7 +3286,7 @@ fn run_inner(
                 name.to_owned()
             };
             crate::selection_ui::heading(app, &format!("Проверяю рабочий режим: {label}"))?;
-            let mut engine = Some(start_trial(snapshot.root(), command, lifetime)?);
+            let mut engine = Some(start_trial(snapshot.root(), command, final_lifetime)?);
             let actual = measured(
                 &context,
                 &targets,
@@ -2902,8 +3295,23 @@ fn run_inner(
                 &json!({"Schema":1,"RunId":run_id,"Stage":stage,"StrategyId":id,"CandidateCheck":check_index}),
                 &baseline(&table["0"]),
                 &BTreeSet::new(),
+                arguments.parallel().into(),
             );
-            let (actual, _) = finish_trial(engine, actual)?;
+            let actual = actual.and_then(|(rows, _)| {
+                let actions = current::final_actions(
+                    &context,
+                    required_actions,
+                    current::FinalProfile {
+                        settings: &settings,
+                        id,
+                        command,
+                        context: &result_context,
+                    },
+                    &mut engine,
+                )?;
+                Ok((rows, actions))
+            });
+            let (actual, action_checks) = finish_trial(engine, actual)?;
             // The retained command only needs to preserve its own working coverage.
             let expected = if retained {
                 final_reference(
@@ -2918,7 +3326,7 @@ fn run_inner(
                     .context("Рабочая стратегия отсутствует в измерении")?;
                 final_reference(&working_reference, measured, &table["0"], panel)
             };
-            let check = endpoints::validate_final(
+            let mut check = endpoints::validate_final(
                 &targets,
                 &expected,
                 &actual,
@@ -2960,6 +3368,20 @@ fn run_inner(
                     finish_trial(trial, result)
                 },
             )?;
+            if let Some(error) = current::action_error(&action_checks) {
+                check.confirmed = false;
+                check.error = Some(match check.error {
+                    Some(previous) => format!("{previous}. {error}"),
+                    None => error,
+                });
+            }
+            if !action_checks.is_empty() {
+                final_actions.borrow_mut().push(json!({"profile":id,"retained":retained,"check":check_index,"actions":action_checks}));
+                action_restorations.borrow_mut().insert(
+                    id.into(),
+                    current::restored_labels(&working_actions, &action_checks),
+                );
+            }
             context.assert_current()?;
             crate::selection_ui::validation_notice(
                 app,
@@ -3041,10 +3463,18 @@ fn run_inner(
                                 &metadata,
                                 &clean,
                                 &BTreeSet::new(),
+                                arguments.parallel().into(),
                             );
                             Ok(probe_details(&finish_trial(engine, result)?.0))
                         },
                     )?;
+                    let restored = action_restorations.borrow();
+                    if regressions.is_empty()
+                        && let (Some(actions), Some(confirmed)) =
+                            (restored.get(id), proof["confirmed"].as_array_mut())
+                    {
+                        confirmed.extend(actions.iter().map(|action| json!(action)));
+                    }
                     let confirmed = proof["confirmed"].as_array().is_some_and(|v| !v.is_empty());
                     proof["regressions"] = json!(regressions);
                     availability_checks.insert(id.to_owned(), proof);
@@ -3062,6 +3492,7 @@ fn run_inner(
                 if best.id != settings.get("alt") {
                     let preview = json!({"best":best,"trial_best":trial_best,"rows":sums,"primary":settings.get("alt"),"final_checks":final_checks,"connection_selection":latency_preference,"timings":timings,
                         "trial_service_scores":screening.service_scores,"trial_score_reference":proposed.id,"decision_reason":decision_reason,
+                        "working_actions":working_actions,"final_actions":*final_actions.borrow(),
                         "strategy_names":all.iter().map(|s|(&s.id,s.display_name())).collect::<BTreeMap<_,_>>()});
                     select = arguments.apply || crate::selection_ui::choose_primary(app, &preview)?;
                     if select {
@@ -3098,6 +3529,7 @@ fn run_inner(
             recommendation_status = "confirmed";
         }
         context.check_current(true)?;
+        phase_times = serde_json::to_value(&*context.phases.borrow())?;
         snapshot.release_state_pins();
         let validation = if checked.confirmed {
             Ok(())
@@ -3110,7 +3542,8 @@ fn run_inner(
             ))
         };
         validation_error = accept_candidate(validation, || {
-            publish(
+            let clock = Instant::now();
+            let result = publish(
                 app,
                 &settings,
                 &candidate,
@@ -3126,7 +3559,9 @@ fn run_inner(
                     );
                     network_monitor.check(app, &journal, true)
                 },
-            )
+            );
+            publish_ms = Some(clock.elapsed().as_secs_f64() * 1000.);
+            result
         })?;
         network_metrics = network_monitor.metrics();
         accepted = validation_error.is_none();
@@ -3142,6 +3577,7 @@ fn run_inner(
     } else {
         context.check_current(true)?;
         network_metrics = context.network_monitor.metrics();
+        phase_times = serde_json::to_value(&*context.phases.borrow())?;
         if !arguments.report_only {
             snapshot.release_state_pins();
         }
@@ -3184,12 +3620,36 @@ fn run_inner(
     report["next_quick_latency"] = json!(next_quick_latency);
     report["latency_rechecks"] = json!(latency_rechecks);
     report["availability_checks"] = json!(availability_checks);
+    report["required_actions"] = json!(required_actions);
+    report["working_actions"] = json!(working_actions);
+    report["final_actions"] = json!(final_actions);
+    report["service_probes_route"] = json!("DirectSockets");
     report["decision_reason"] = json!(decision_reason);
     report["family_selection"] = json!(family_selection);
     report["quick_screen"] = json!(quick_screen);
+    report["primary_control_recheck_policy"] = json!(
+        arguments
+            .adaptive_first_pass()
+            .then_some(PRIMARY_CONTROL_RECHECK)
+    );
+    report["primary_control_recheck"] = json!(primary_control_recheck);
+    report["phase_times"] = phase_times;
+    report["publish_ms"] = json!(publish_ms);
     report["strategy_families"] = json!(families::catalog(&all));
     report["parallel"] = json!(arguments.parallel());
     report["retry_parallel"] = json!(arguments.retry_parallel());
+    report["adaptive_retry_parallel"] = json!(arguments.adaptive_retry_parallel());
+    report["main_first_pass_parallel"] = json!(
+        arguments
+            .adaptive_first_pass()
+            .then_some(TestArgs::MAIN_FIRST_PARALLEL)
+    );
+    report["main_unpinned_parallel"] = json!(
+        arguments
+            .adaptive_first_pass()
+            .then_some(TestArgs::MAIN_UNPINNED_PARALLEL)
+    );
+    report["quick_retry_timeout_ms"] = json!(arguments.quick_retry_timeout_ms());
     report["endpoint_policy"] = json!("verified-baseline-peer-live-dns-final-v2");
     report["timeout_ms"] = json!(arguments.timeout_ms);
     report["network_monitor"] = network_metrics;
@@ -3396,6 +3856,7 @@ fn comparison(
                 &metadata,
                 &baseline(&warm),
                 &BTreeSet::new(),
+                arguments.parallel().into(),
             );
             let finished_ms = zapret_platform::monotonic_ms()? - context.clock_origin;
             let mut end = context
@@ -3580,6 +4041,42 @@ mod tests {
             raw: json!({}),
         }
     }
+
+    #[test]
+    fn quick_panel_keeps_controls_and_failed_services_without_synthetic_probes() {
+        let rows: Vec<_> = [
+            ("Clean", "a", "OK"),
+            ("Clean", "b", "OK"),
+            ("Clean", "steam", "FAIL"),
+            ("DPI", "synthetic", "FAIL"),
+            ("YouTube", "thumbnail", "OK"),
+            ("YouTube", "web", "FAIL"),
+        ]
+        .into_iter()
+        .map(|(group, name, state)| Row {
+            group: group.into(),
+            name: name.into(),
+            url: format!("https://{name}.example/"),
+            ..row(state)
+        })
+        .collect();
+        let targets: Vec<_> = rows
+            .iter()
+            .map(|row| Target {
+                group: row.group.clone(),
+                name: row.name.clone(),
+                url: row.url.clone(),
+                post: false,
+                expected: None,
+                peer: None,
+            })
+            .collect();
+        let selected = quick::panel(&targets, &rows, &[], &targets[..2]);
+        assert_eq!(
+            selected.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "steam", "thumbnail", "web"]
+        );
+    }
     #[test]
     fn retry_marks_recovered_results_flaky_and_final_replay_requires_actual_success() {
         let mut rows = vec![row("FAIL")];
@@ -3588,6 +4085,122 @@ mod tests {
         assert_eq!(summary("12", &rows, &BTreeMap::new()).score, 0.5);
         assert!(final_check(&rows, &[row("FAIL")]).is_err());
         assert!(final_check(&rows, &[row("OK")]).is_ok());
+    }
+
+    #[test]
+    fn short_retry_budget_needs_stable_controls_and_a_regular_search_batch() {
+        let arguments = TestArgs::default();
+        let mut plan = retries::Plan::default();
+        let mut first = ["one", "two"].map(|name| Row {
+            group: "Clean".into(),
+            name: name.into(),
+            url: format!("https://control-{name}.example.test/"),
+            ..row("OK")
+        });
+        let clean = BTreeMap::from([("one".into(), 10.), ("two".into(), 10.)]);
+        for stage in ["quick-screen", "main"] {
+            assert_eq!(
+                retries::timeout_for_batch(&arguments, stage, &plan, &first, Some(&clean)),
+                3500
+            );
+        }
+        assert_eq!(
+            retries::timeout_for_batch(&arguments, "main", &plan, &first, None),
+            3500
+        );
+        for stage in [
+            "working-reference",
+            "final",
+            "control-before",
+            "baseline-recheck",
+        ] {
+            assert_eq!(
+                retries::timeout_for_batch(&arguments, stage, &plan, &first, Some(&clean)),
+                5000
+            );
+        }
+        plan.sampled.insert("a".into());
+        assert_eq!(
+            retries::timeout_for_batch(&arguments, "main", &plan, &first, Some(&clean)),
+            5000
+        );
+        plan.sampled.clear();
+        first[1].url = first[0].url.clone();
+        assert_eq!(
+            retries::timeout_for_batch(&arguments, "quick-screen", &plan, &first, Some(&clean)),
+            5000
+        );
+    }
+
+    #[test]
+    fn adaptive_retry_width_needs_healthy_controls_and_separate_destinations() {
+        let targets: Vec<_> = (1..=17)
+            .map(|i| Target {
+                group: "DPI".into(),
+                name: format!("target-{i}"),
+                url: format!("https://server-{i}.example.test/"),
+                post: false,
+                expected: None,
+                peer: Some(format!("192.0.2.{i}:443").parse().unwrap()),
+            })
+            .collect();
+        let first: Vec<_> = targets
+            .iter()
+            .map(|target| Row {
+                group: target.group.clone(),
+                name: target.name.clone(),
+                url: target.url.clone(),
+                termination: "Timeout".into(),
+                ..row("FAIL")
+            })
+            .chain(["one", "two"].map(|name| Row {
+                group: "Clean".into(),
+                name: name.into(),
+                url: format!("https://control-{name}.example.test/"),
+                ..row("OK")
+            }))
+            .collect();
+        let clean = BTreeMap::from([("one".into(), 10.), ("two".into(), 10.)]);
+        let width = |targets: &[Target], first: &[Row]| {
+            retries::parallel_for_batch(targets, first, &clean, 4, 16)
+        };
+        assert_eq!(width(&targets, &first), 16);
+        assert_eq!(width(&targets[..7], &first), 7);
+        assert_eq!(width(&targets[..4], &first), 4);
+        assert_eq!(width(&targets, &first[..18]), 4);
+
+        let mut peers = targets.clone();
+        for target in &mut peers[..5] {
+            target.peer = Some("[::ffff:192.0.2.1]:8443".parse().unwrap());
+        }
+        assert_eq!(width(&peers, &first), 4);
+
+        let mut hosts = targets.clone();
+        let mut samples = first.clone();
+        for (target, initial) in hosts.iter_mut().zip(&mut samples).take(5) {
+            target.url = format!("https://shared.example.test/{}", target.name);
+            initial.url.clone_from(&target.url);
+        }
+        assert_eq!(width(&hosts, &samples), 4);
+
+        let mut unpinned = targets.clone();
+        for target in &mut unpinned[..4] {
+            target.peer = None;
+        }
+        assert_eq!(width(&unpinned, &first), 8);
+        let mut samples = first.clone();
+        samples[0].raw = json!({"remote_address":"192.0.2.1:443"});
+        assert_eq!(width(&unpinned, &samples), 16);
+        samples[0].raw = json!({"remote_address":"[::ffff:192.0.2.5]:8443"});
+        assert_eq!(width(&unpinned, &samples), 8);
+
+        let mut samples = first.clone();
+        samples[0].termination = "TcpFailure".into();
+        assert_eq!(width(&targets, &samples), 8);
+        for initial in &mut samples[1..9] {
+            initial.termination = "TcpFailure".into();
+        }
+        assert_eq!(width(&targets, &samples), 4);
     }
 
     #[test]
@@ -4230,6 +4843,112 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_retries_are_bounded_to_the_single_round_quick_picker() {
+        assert_eq!(parse_test(&[]).adaptive_retry_parallel(), Some(16));
+        for flags in [
+            &["--fixed-retries"][..],
+            &["--full"],
+            &["--rounds", "2"],
+            &["--parallel", "8"],
+            &["--compare-a", "12", "--compare-b", "13"],
+        ] {
+            assert_eq!(
+                parse_test(flags).adaptive_retry_parallel(),
+                None,
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wider_main_first_pass_needs_twice_healthy_controls_and_independent_targets() {
+        let targets: Vec<_> = (1..=30)
+            .map(|i| Target {
+                group: "DPI".into(),
+                name: format!("target-{i}"),
+                url: format!("https://server-{i}.example.test/"),
+                post: false,
+                expected: None,
+                peer: Some(format!("192.0.2.{i}:443").parse().unwrap()),
+            })
+            .collect();
+        let controls = ["a", "b"].map(|name| Target {
+            group: "Clean".into(),
+            name: name.into(),
+            url: format!("https://control-{name}.example.test/"),
+            post: false,
+            expected: None,
+            peer: None,
+        });
+        let before: Vec<_> = controls
+            .iter()
+            .cycle()
+            .take(4)
+            .map(|t| Row {
+                group: t.group.clone(),
+                name: t.name.clone(),
+                url: t.url.clone(),
+                ..row("OK")
+            })
+            .collect();
+        let clean = BTreeMap::from([("a".into(), 10.), ("b".into(), 10.)]);
+        let wide = |flags: &[&str], targets: &[Target], before: &[Row]| {
+            profile_first_width(&parse_test(flags), targets, &controls, before, &clean)
+        };
+        assert_eq!(wide(&[], &targets, &before), ProbeWidth::AdaptiveMain);
+        assert_eq!(wide(&[], &targets[..24], &before), ProbeWidth::Fixed(16));
+        assert_eq!(wide(&[], &targets, &before[..3]), ProbeWidth::Fixed(16));
+        for flags in [
+            &["--parallel", "16"][..],
+            &["--fixed-retries"],
+            &["--rounds", "2"],
+        ] {
+            assert_eq!(wide(flags, &targets, &before), ProbeWidth::Fixed(16));
+        }
+        assert_eq!(wide(&["--full"], &targets, &before), ProbeWidth::Fixed(32));
+
+        let mut shared = targets.clone();
+        for target in &mut shared[..4] {
+            target.peer = Some("[::ffff:192.0.2.5]:443".parse().unwrap());
+        }
+        assert_eq!(wide(&[], &shared, &before), ProbeWidth::Fixed(16));
+        let mut shared = targets.clone();
+        for target in &mut shared[..5] {
+            target.url = "https://shared.example.test./path".into();
+        }
+        assert_eq!(wide(&[], &shared, &before), ProbeWidth::Fixed(16));
+        let mut unpinned = targets;
+        for target in &mut unpinned[3..] {
+            target.peer = None;
+        }
+        assert_eq!(wide(&[], &unpinned, &before), ProbeWidth::Fixed(16));
+    }
+
+    #[test]
+    fn quick_retry_deadline_is_configurable_within_the_default_search_policy() {
+        assert_eq!(parse_test(&[]).quick_retry_timeout_ms(), Some(3500));
+        assert_eq!(
+            parse_test(&["--retry-timeout-ms", "4000"]).quick_retry_timeout_ms(),
+            Some(4000)
+        );
+        for flags in [
+            &["--retry-timeout-ms", "5000"][..],
+            &["--timeout-ms", "6000"],
+            &["--fixed-retries"],
+            &["--full"],
+            &["--rounds", "2"],
+            &["--parallel", "8"],
+            &["--compare-a", "12", "--compare-b", "13"],
+        ] {
+            assert_eq!(
+                parse_test(flags).quick_retry_timeout_ms(),
+                None,
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[test]
     fn worker_clocks_must_share_the_captured_batch_origin() {
         let mut rows = vec![row("OK")];
         assert!(align_observations(&mut rows, 100., 110., 150.).is_err());
@@ -4424,6 +5143,46 @@ mod tests {
     }
 
     #[test]
+    fn trial_panel_keeps_two_repeatable_controls_when_both_reserves_fail() {
+        let targets = ["windows_http", "firefox_https", "booking", "adobe"].map(|name| Target {
+            group: "Clean".into(),
+            name: name.into(),
+            url: format!("https://{name}.example/"),
+            post: false,
+            expected: None,
+            peer: None,
+        });
+        let clean = targets.iter().map(|t| (t.name.clone(), 10.)).collect();
+        let before: Vec<_> = targets
+            .iter()
+            .zip(["200", "200", "301", "403"])
+            .flat_map(|(target, code)| {
+                let sample = Row {
+                    group: target.group.clone(),
+                    name: target.name.clone(),
+                    url: target.url.clone(),
+                    code: code.into(),
+                    ..row("OK")
+                };
+                [sample.clone(), sample]
+            })
+            .collect();
+
+        let panel = controls_for_trial(&targets, &before, &clean);
+        assert_eq!(
+            panel.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["windows_http", "firefox_https"]
+        );
+        assert!(control_failures(&panel, &before, &before).is_empty());
+
+        let mut after = before.clone();
+        after[2].code = "503".into();
+        assert!(!control_failures(&panel, &before, &after).is_empty());
+        let unready = controls_for_trial(&targets, &after, &clean);
+        assert!(!control_failures(&unready, &after, &after).is_empty());
+    }
+
+    #[test]
     fn baseline_cost_orders_queued_targets_once_without_reordering_equal_costs() {
         let targets: Vec<_> = ["fast", "slow", "tie"]
             .into_iter()
@@ -4512,6 +5271,60 @@ mod tests {
             assert!(!control_failures(&targets, &rows, &changed).is_empty());
         }
     }
+    #[test]
+    fn primary_recheck_requires_two_of_the_original_controls_on_both_sides() {
+        let selected = ["windows", "browser", "redirect"].map(|name| Target {
+            group: "Clean".into(),
+            name: name.into(),
+            url: format!("https://{name}.example/"),
+            post: false,
+            expected: None,
+            peer: None,
+        });
+        let before: Vec<_> = selected
+            .iter()
+            .cycle()
+            .take(6)
+            .map(|target| Row {
+                group: target.group.clone(),
+                name: target.name.clone(),
+                url: target.url.clone(),
+                ..row("OK")
+            })
+            .collect();
+        let clean = selected
+            .iter()
+            .map(|target| (target.name.clone(), 10.))
+            .collect();
+        let find_pair = |before: &[Row], after: &[Row]| {
+            let failures = control_failures(&selected, before, after);
+            primary_recheck_controls(&selected, before, after, &clean, &failures)
+        };
+        assert!(find_pair(&before, &before).is_empty());
+        let mut after = before.clone();
+        for index in [2, 5] {
+            after[index].code = "301".into();
+        }
+        let pair = find_pair(&before, &after);
+        assert!(
+            pair.iter()
+                .map(Target::key)
+                .eq(selected[..2].iter().map(Target::key))
+        );
+
+        assert!(find_pair(&before[1..], &after).is_empty());
+        let mut duplicate = after.clone();
+        duplicate.push(after[0].clone());
+        assert!(find_pair(&before, &duplicate).is_empty());
+
+        let mut two_failed = after.clone();
+        two_failed[1].tls_ms = 0.;
+        assert!(find_pair(&before, &two_failed).is_empty());
+        let mut too_slow = after;
+        too_slow[1].tls_ms = 600.;
+        assert!(find_pair(&before, &too_slow).is_empty());
+    }
+
     #[test]
     fn skipped_rounds_do_not_duplicate_an_earlier_strategy_measurement() {
         let mut table = BTreeMap::from([

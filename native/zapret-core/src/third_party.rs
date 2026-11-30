@@ -46,20 +46,25 @@ struct DependencyKind {
     kind: Option<String>,
 }
 
-pub(crate) fn generate(metadata: &[u8], sysroot: &Path, output: &Path) -> Result<()> {
+pub fn write_dependency_notices(
+    metadata: &[u8],
+    sysroot: &Path,
+    output: &Path,
+    roots: &[&str],
+    title: &str,
+) -> Result<()> {
     let Metadata {
         mut packages,
         resolve,
     } = serde_json::from_slice(metadata).context("Read Cargo dependency graph")?;
-    let selected = release_dependencies(&packages, &resolve)?;
+    let selected = release_dependencies(&packages, &resolve, roots)?;
     packages.retain(|package| package.source.is_some() && selected.contains(package.id.as_str()));
     packages.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
 
-    let mut index = String::from(concat!(
-        "Rust dependencies for the Windows native application\n\n",
-        "Source expressions are listed as declared by each crate. All license\n",
-        "alternatives supplied in its published source are retained below.\n\n",
-    ));
+    let mut index = format!(
+        "{title}\n\nSource expressions are listed as declared by each crate. All license\n\
+         alternatives supplied in its published source are retained below.\n\n"
+    );
     let separator = "=".repeat(72);
     let mut seen_notices = HashSet::new();
     let mut notices = String::new();
@@ -96,7 +101,7 @@ pub(crate) fn generate(metadata: &[u8], sysroot: &Path, output: &Path) -> Result
         for path in files {
             let text = read_notice(&path)?;
             let content = format!("{}\n", text.trim_start_matches('\u{feff}').trim());
-            let digest = zapret_core::sha256(content.as_bytes()).to_ascii_lowercase();
+            let digest = crate::sha256(content.as_bytes()).to_ascii_lowercase();
             let short = &digest[..16];
             let name = path
                 .file_name()
@@ -117,7 +122,7 @@ pub(crate) fn generate(metadata: &[u8], sysroot: &Path, output: &Path) -> Result
     let output_text = format!(
         "{index}\n{notices}\n{separator}\nRust standard library distribution notices (original HTML)\n{separator}\n{std_notices}"
     );
-    zapret_core::atomic_write(output, output_text.as_bytes())?;
+    crate::atomic_write(output, output_text.as_bytes())?;
     println!(
         "Collected {} locked crate notices and Rust standard library notices",
         packages.len()
@@ -125,7 +130,11 @@ pub(crate) fn generate(metadata: &[u8], sysroot: &Path, output: &Path) -> Result
     Ok(())
 }
 
-fn release_dependencies(packages: &[Package], resolve: &Resolve) -> Result<HashSet<String>> {
+fn release_dependencies(
+    packages: &[Package],
+    resolve: &Resolve,
+    roots: &[&str],
+) -> Result<HashSet<String>> {
     let nodes: HashMap<_, _> = resolve
         .nodes
         .iter()
@@ -133,17 +142,11 @@ fn release_dependencies(packages: &[Package], resolve: &Resolve) -> Result<HashS
         .collect();
     let mut pending: Vec<_> = packages
         .iter()
-        .filter(|package| {
-            package.source.is_none()
-                && matches!(
-                    package.name.as_str(),
-                    "zapret" | "zapret-worker" | "zapret-ring-ffi" | "zapret-wincompat"
-                )
-        })
+        .filter(|package| package.source.is_none() && roots.contains(&package.name.as_str()))
         .map(|package| package.id.as_str())
         .collect();
     ensure!(
-        pending.len() == 4,
+        !roots.is_empty() && pending.len() == roots.len(),
         "Missing release crates in Cargo metadata"
     );
     let mut selected = HashSet::new();

@@ -51,6 +51,7 @@ struct Batch {
     length: usize,
     count: u32,
     error: u32,
+    timing: *mut c_void,
 }
 
 #[repr(C)]
@@ -62,7 +63,7 @@ struct Send {
 
 const _: () = {
     let pointer = size_of::<Handle>();
-    assert!(size_of::<Batch>() == pointer + 8);
+    assert!(size_of::<Batch>() == 2 * pointer + 8);
     assert!(size_of::<Handles>() == 3 * pointer && size_of::<Diagnostics>() == 3 * pointer);
     assert!(size_of::<Receive>() == 3 * pointer && size_of::<Send>() == 3 * pointer);
 };

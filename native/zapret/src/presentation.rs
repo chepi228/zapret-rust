@@ -38,14 +38,20 @@ pub fn for_action(action: &Action) -> Context {
                 "test"
             }
         }
+        Action::CheckCurrent
+        | Action::CheckCurrentWorker { .. }
+        | Action::RequiredActions { .. }
+        | Action::ProfileMediaWorker { .. } => "profile-verification",
         Action::Lab(_) => "lab",
         Action::ComparisonReport { .. } => "comparison-report",
         Action::Autotune { .. } => "autotune",
         Action::ConnectionCheck(_) => "connection",
         Action::Webcheck(_) => "web",
-        Action::YoutubeCheck => "youtube",
+        Action::YoutubeCheck { .. } => "youtube",
+        Action::Scenario { .. } => "scenario",
         Action::Voicecheck(_) => "voice",
         Action::Latency(_) => "latency",
+        Action::LoadBench { .. } => "load-bench",
         Action::ProviderCheck(_) => "provider-check",
         Action::ProviderInfo(_) => "provider",
         Action::Track { .. } => "track-report",
@@ -92,6 +98,7 @@ pub fn for_action(action: &Action) -> Context {
 pub fn text(context: &Context, value: &Value) -> String {
     let operation = context.operation.as_str();
     match operation {
+        "profile-verification" => return value["text"].as_str().unwrap_or_default().into(),
         "service-autostart" => {
             if value["known"] != true {
                 return "Режим автозапуска не подтверждён.".into();
@@ -385,6 +392,44 @@ pub(crate) fn telegram_media_text(value: &Value) -> String {
         "Тестовый файл Telegram — {}",
         describe(&value["file"])
     ));
+    let file = &value["file"];
+    if let (Some(first), Some(speed)) = (
+        file["first_chunk_ms"].as_f64(),
+        file["bytes_per_second"].as_f64(),
+    ) {
+        lines.push(format!(
+            "Первый блок файла через {first:.0} мс, скорость {:.1} КиБ/с.",
+            speed / 1024.
+        ));
+    }
+    if let Some(ms) = file["regular_rpc_during_transfer"]["rtt_ms"].as_f64() {
+        lines.push(format!(
+            "Ответ на ping обычного DC при проверке файла: {ms:.0} мс."
+        ));
+    }
+    if let Some(rows) = value["route_metrics"]["rows"].as_array() {
+        lines.push("Мост с начала работы, отдельно по дата-центрам:".into());
+        for row in rows.iter().filter(|r| r["test"] == false) {
+            let kind = if row["traffic"] == "media" {
+                "файлы"
+            } else {
+                "сообщения"
+            };
+            let slots = row["dial_slots"].as_u64().unwrap_or(0);
+            let wait = if slots == 0 {
+                "нет новых подключений".into()
+            } else {
+                format!(
+                    "ожидание разрешения на подключение {:.2} мс в среднем",
+                    row["dial_wait_us"].as_f64().unwrap_or(0.) / 1000. / slots as f64
+                )
+            };
+            lines.push(format!(
+                "DC {} · {kind} · взято из пула {}, пустой пул {} · {wait}",
+                row["dc"], row["pool_hits"], row["pool_empty"]
+            ));
+        }
+    }
     lines.join("\n")
 }
 

@@ -3,6 +3,7 @@ mod handles;
 mod send;
 use crate::engine_loop::{
     BATCH, Batch, ERROR_INVALID_DATA, OVERSIZE, RECEIVE_ERROR, SHUTDOWN, TimerOps,
+    performance::counter,
 };
 use crate::logging::LogSink;
 use core::ffi::c_void;
@@ -82,6 +83,11 @@ unsafe extern "C-unwind" fn zapret_win_receive(
     if unsafe { ResetEvent(event) } == 0 {
         return receive_error(batch, unsafe { GetLastError() });
     }
+    // The adapter uses this pointer only during the synchronous Rust call.
+    let mut timing = unsafe { batch.timing.as_mut() };
+    if let Some(timing) = timing.as_deref_mut() {
+        timing.submitted = counter();
+    }
     let error = unsafe {
         (ops.submit)(
             handle,
@@ -93,6 +99,11 @@ unsafe extern "C-unwind" fn zapret_win_receive(
             &raw mut overlapped,
         )
     };
+    if let Some(timing) = timing.as_deref_mut() {
+        timing.submit_returned = counter();
+        timing.notified = timing.submit_returned;
+        timing.pending = error == ERROR_IO_PENDING;
+    }
     if error == ERROR_IO_PENDING {
         // The operation may still write to the capture buffer, address array,
         // byte counts and OVERLAPPED. Their storage remains live until drain.
@@ -108,14 +119,23 @@ unsafe extern "C-unwind" fn zapret_win_receive(
                 MAX_POLL_DELAY_MS
             };
             match unsafe { WaitForSingleObject(pending.event, interval) } {
-                WAIT_OBJECT_0 => match pending.complete() {
-                    Ok(length) => {
-                        received = length;
-                        break;
+                WAIT_OBJECT_0 => {
+                    if let Some(timing) = timing.as_deref_mut() {
+                        timing.notified = counter();
                     }
-                    Err(error) => return receive_error(batch, error),
-                },
+                    match pending.complete() {
+                        Ok(length) => {
+                            received = length;
+                            break;
+                        }
+                        Err(error) => return receive_error(batch, error),
+                    }
+                }
                 WAIT_TIMEOUT => {
+                    if let Some(timing) = timing.as_deref_mut() {
+                        timing.timeouts = timing.timeouts.saturating_add(1);
+                        timing.last_repoll_started = counter();
+                    }
                     let status = (ops.poll)();
                     if status != BATCH {
                         return status;
@@ -127,6 +147,9 @@ unsafe extern "C-unwind" fn zapret_win_receive(
                             *deadline = (timers.run)(now);
                             delay = deadline.saturating_sub((timers.now)());
                         }
+                    }
+                    if let Some(timing) = timing.as_deref_mut() {
+                        timing.last_repoll_ended = counter();
                     }
                 }
                 _ => return receive_error(batch, unsafe { GetLastError() }),

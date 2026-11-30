@@ -1,8 +1,8 @@
-# zapret-rust 1.4
+# zapret-rust
 
 **YouTube, Discord and Telegram Desktop on Windows 10/11 x64.** If your ISP restricts access through deep packet inspection (DPI), zapret-rust helps you choose a strategy for your connection. One menu lets you start the bypass, test Discord attachments and connect Telegram to a local bridge.
 
-**[Download the Windows x64 ZIP](https://github.com/chepi228/zapret-rust/releases/download/v1.4/zapret-rust-v1.4-windows-x64.zip)** · [All release files](https://github.com/chepi228/zapret-rust/releases/tag/v1.4) · [What's new in 1.4](CHANGELOG.md) · [Русский](README.md)
+**[Windows x64](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-windows-x64.zip)** · **[Linux x86_64](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64.tar.gz)** · [Release 1.5](https://github.com/chepi228/zapret-rust/releases/tag/v1.5) · [Version history](CHANGELOG.md) · [Русский](README.md)
 
 ## Start on Windows
 
@@ -89,13 +89,15 @@ Choose **4 → 1**, then accept the proxy link in Telegram Desktop. The bridge l
 - If a site works on only some of its DNS addresses, HTTPS checks, list downloads and the Telegram bridge can try a second address after 250 ms while the first connection is still setting up. An explicit failure starts the next attempt immediately. Each connection verifies the original hostname, and the request is sent once over the first ready connection. Auto Pick counts a recovery from stalled TLS toward availability. When the preferred address wins, its sample remains eligible for latency comparisons.
 - After more than 16 failed requests, Auto Pick retries a sample across services with fewer concurrent requests. If two distinct services recover, it rechecks the remaining addresses that timed out or failed to connect over TCP. The report includes the number of expanded retries.
 
-The Windows guide covers all menu options, custom lists and recovery after an interrupted update. [Windows guide in Russian](https://github.com/chepi228/zapret-rust/blob/v1.4/docs/windows.md)
+The Windows guide covers all menu options, custom lists and recovery after an interrupted update. [Windows guide in Russian](docs/windows.md)
 
 ## Downloads and Linux
 
-The ZIP, 7z and RAR for manual installation contain the same `zapret-rust` folder. Windows can open the ZIP directly. [ZIP](https://github.com/chepi228/zapret-rust/releases/download/v1.4/zapret-rust-v1.4-windows-x64.zip) · [7z](https://github.com/chepi228/zapret-rust/releases/download/v1.4/zapret-rust-v1.4-windows-x64.7z) · [RAR](https://github.com/chepi228/zapret-rust/releases/download/v1.4/zapret-rust-v1.4-windows-x64.rar) · [SHA-256 checksums](https://github.com/chepi228/zapret-rust/releases/download/v1.4/SHA256SUMS.txt)
+The Windows and Linux archives unpack into a `zapret-rust` folder. [SHA-256 checksums](https://github.com/chepi228/zapret-rust/releases/download/v1.5/SHA256SUMS.txt)
 
-The separate Linux installer downloads upstream **zapret2 v1.0.7**, verifies its SHA-256 and opens its interactive setup. Add `--prepare-only` to prepare the files without installing the system service. [Linux installer](https://github.com/chepi228/zapret-rust/releases/download/v1.4/zapret-rust-v1.4-linux-install.sh) · [Linux guide in Russian](https://github.com/chepi228/zapret-rust/blob/v1.4/docs/linux.md)
+The native Linux x86_64 build includes a local SOCKS5 proxy for applications, HTTPS checks, and the Rust Telegram bridge. [Build and run on Linux](docs/linux.md)
+
+The installer from release 1.4 downloads upstream **zapret2 v1.0.7**, verifies its SHA-256 and opens its interactive setup. Add `--prepare-only` to prepare the files without installing the system service. [Release 1.4 installer](https://github.com/chepi228/zapret-rust/releases/download/v1.4/zapret-rust-v1.4-linux-install.sh)
 
 ```sh
 sh zapret-rust-v1.4-linux-install.sh

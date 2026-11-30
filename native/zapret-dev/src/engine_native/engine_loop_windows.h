@@ -37,6 +37,7 @@ typedef struct {
     size_t length;
     uint32_t count;
     uint32_t error;
+    void *timing;
 } zapret_capture_batch;
 
 typedef struct {
@@ -71,8 +72,9 @@ typedef struct {
     void (*report)(uint32_t, uint32_t, size_t, size_t);
 } zapret_capture_ops;
 
-_Static_assert(sizeof(zapret_capture_batch) == sizeof(size_t) + 8 &&
-    offsetof(zapret_capture_batch, count) == sizeof(size_t),
+_Static_assert(sizeof(zapret_capture_batch) == 2 * sizeof(void *) + 8 &&
+    offsetof(zapret_capture_batch, count) == sizeof(size_t) &&
+    offsetof(zapret_capture_batch, timing) == sizeof(size_t) + 8,
     "Rust capture batch ABI");
 _Static_assert(sizeof(zapret_loop_timers) == 5 * sizeof(void *) &&
     sizeof(zapret_win_receive_ops) == 3 * sizeof(void *) &&

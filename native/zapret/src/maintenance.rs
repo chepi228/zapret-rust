@@ -1225,10 +1225,13 @@ fn configured_bypass(
         return (true, "Voice");
     }
     let mode = settings.get("game").to_ascii_lowercase();
-    let game = (protocol == "tcp"
-        && game_protocols.tcp
-        && port_in_list(port, settings.get("gametcp")))
-        || (protocol == "udp" && game_protocols.udp && port_in_list(port, settings.get("gameudp")));
+    let game = !settings.service_capture()
+        && ((protocol == "tcp"
+            && game_protocols.tcp
+            && port_in_list(port, settings.get("gametcp")))
+            || (protocol == "udp"
+                && game_protocols.udp
+                && port_in_list(port, settings.get("gameudp"))));
     let web = (protocol == "tcp" && [80, 443, 8443].contains(&port))
         || (protocol == "udp" && port == 443);
     if !web && !game {
@@ -1730,6 +1733,7 @@ pub fn report(app: &App, output: Option<&Path>) -> Result<Value> {
         "connection-check-last.json",
         "web-check-last.json",
         "youtube-check-last.json",
+        "scenario-check-last.json",
         "voice-check-last.json",
         "provider-check-last.json",
         "latency-check-last.json",

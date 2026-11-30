@@ -276,6 +276,7 @@ const ENGINE_SETTINGS: [&str; 7] = [
 fn engine_settings(settings: &Settings) -> BTreeMap<String, String> {
     ENGINE_SETTINGS
         .into_iter()
+        .chain(settings.service_capture().then_some("gamecapture"))
         .chain(
             settings
                 .get("game")
@@ -340,6 +341,7 @@ fn read_confirmed(root: &Path) -> Result<Option<Confirmed>> {
     for (k, v) in &record.settings {
         ensure!(
             ENGINE_SETTINGS.contains(&k.as_str())
+                || k == "gamecapture"
                 || (k == "gameapps" && record.settings["game"].eq_ignore_ascii_case("selected")),
             "Unknown confirmed setting"
         );
@@ -722,6 +724,7 @@ fn start_prepared(root: &Path, args: &Value, install: bool) -> Result<Value> {
                 return Err(original);
             }
             let mut restored = current.clone();
+            restored.set("gamecapture", "configured")?;
             for (k, v) in confirmed.settings {
                 restored.set(&k, &v)?;
             }

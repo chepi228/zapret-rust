@@ -34,7 +34,11 @@ impl InputHashes<'_> {
     }
 }
 
-pub const PACKAGE_VERSION: &str = "1.4";
+pub const PACKAGE_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_MINOR")
+);
 // Frozen PowerShell signatures retain their historical release identity.
 const LEGACY_PACKAGE_VERSION: &str = "2.2";
 const SCORE_CODE: [&str; 20] = [

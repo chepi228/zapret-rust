@@ -13,7 +13,54 @@ pub struct Snapshot {
     storage: tempfile::TempDir,
     hashes: BTreeMap<String, String>,
     pins: Vec<(PathBuf, File)>,
+    #[cfg(windows)]
+    pinned_large_ids: BTreeMap<String, FileIdentity>,
     complete: bool,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    volume: u64,
+    id: [u8; 16],
+}
+
+#[cfg(windows)]
+fn local_file_identity(file: &File) -> Option<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FILE_NAME_OPENED, FileIdInfo, GetFileInformationByHandleEx,
+        GetFinalPathNameByHandleW, VOLUME_NAME_GUID,
+    };
+
+    let handle = file.as_raw_handle();
+    let mut path = [0u16; 512];
+    // A volume GUID is available only for a local volume managed by Windows.
+    let count = unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            path.as_mut_ptr(),
+            path.len() as u32,
+            FILE_NAME_OPENED | VOLUME_NAME_GUID,
+        )
+    };
+    if count == 0 || count as usize >= path.len() {
+        return None;
+    }
+
+    let mut info = FILE_ID_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    (ok != 0 && info.FileId.Identifier != [0; 16]).then_some(FileIdentity {
+        volume: info.VolumeSerialNumber,
+        id: info.FileId.Identifier,
+    })
 }
 
 pub fn relative_path(text: &str) -> Result<PathBuf> {
@@ -165,6 +212,8 @@ impl Snapshot {
             storage,
             hashes: BTreeMap::new(),
             pins: Vec::new(),
+            #[cfg(windows)]
+            pinned_large_ids: BTreeMap::new(),
             complete: false,
         };
         if pin {
@@ -205,6 +254,12 @@ impl Snapshot {
                 .hashes
                 .insert(name.clone(), zapret_core::sha256_file(&destination)?);
             if pin {
+                #[cfg(windows)]
+                if length >= 1024 * 1024
+                    && let Some(identity) = local_file_identity(&input)
+                {
+                    snapshot.pinned_large_ids.insert(name.clone(), identity);
+                }
                 snapshot.pins.push((source, input));
             }
         }
@@ -228,6 +283,14 @@ impl Snapshot {
     }
 
     pub fn assert_current(&self) -> Result<()> {
+        self.verify_inputs(false)
+    }
+
+    pub(crate) fn assert_pinned_current(&self) -> Result<()> {
+        self.verify_inputs(true)
+    }
+
+    fn verify_inputs(&self, allow_pinned_identity: bool) -> Result<()> {
         if self.complete {
             ensure!(
                 package_inputs(&self.source)?.iter().eq(self.hashes.keys()),
@@ -237,11 +300,22 @@ impl Snapshot {
         for (name, expected) in &self.hashes {
             let path = self.source.join(relative_path(name)?);
             check_plain(&path)?;
+            #[cfg(windows)]
+            if allow_pinned_identity
+                && let Some(expected_id) = self.pinned_large_ids.get(name)
+                && self.pins.iter().any(|(source, _)| source == &path)
+                && let Some(current_id) = local_file_identity(&input_file(&path, false)?)
+            {
+                // The original handle has denied write and delete sharing since capture.
+                ensure!(current_id == *expected_id, "Изменился вход {name}");
+                continue;
+            }
             ensure!(
                 zapret_core::sha256_file(&path)? == *expected,
                 "Изменился вход {name}"
             );
         }
+        let _ = allow_pinned_identity;
         Ok(())
     }
 
@@ -381,6 +455,34 @@ mod tests {
         snapshot.release_state_pins();
         assert!(snapshot.pinned_source_hash(&settings).is_none());
         fs::write(&settings, b"alt=42").unwrap();
+        assert!(snapshot.assert_current().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn large_file_identity_is_valid_only_while_the_file_is_pinned() {
+        let source = tempfile::tempdir().unwrap();
+        let root = source.path();
+        fs::create_dir(root.join("runtime")).unwrap();
+        let name = "runtime/test-rank.txt";
+        let path = root.join(name);
+        fs::write(&path, vec![b'a'; 1024 * 1024]).unwrap();
+        let mut snapshot = Snapshot::package(root).unwrap();
+
+        snapshot.assert_pinned_current().unwrap();
+        assert!(OpenOptions::new().write(true).open(&path).is_err());
+        assert!(fs::rename(&path, path.with_extension("old")).is_err());
+        if let Some(identity) = snapshot.pinned_large_ids.get_mut(name) {
+            // A different identity at the same path cannot pass the running check.
+            identity.id[0] ^= 1;
+            assert!(snapshot.assert_pinned_current().is_err());
+            snapshot.assert_current().unwrap();
+        }
+
+        snapshot.release_state_pins();
+        snapshot.assert_pinned_current().unwrap();
+        fs::write(&path, vec![b'b'; 1024 * 1024]).unwrap();
+        assert!(snapshot.assert_pinned_current().is_err());
         assert!(snapshot.assert_current().is_err());
     }
 

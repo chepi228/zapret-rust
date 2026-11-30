@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const RETRY_PRUNING: &str = "three_dominating_profiles_and_all_gains_covered";
+
 pub(super) fn panel(
     targets: &[Target],
     baseline: &[Row],
@@ -27,16 +29,9 @@ pub(super) fn panel(
                         .map(Row::key),
                 );
             }
-            "DPI" => {
-                for ok in [false, true] {
-                    if let Some(row) = baseline
-                        .iter()
-                        .find(|r| r.group == group && (r.state == "OK") == ok)
-                    {
-                        selected.insert(row.key());
-                    }
-                }
-            }
+            // The quick ranking uses service results and controls. DPI probes
+            // are still measured on the baseline and every full trial.
+            "DPI" => {}
             _ => {
                 // Prefer actions users can notice (image, validated download, API) over a home page.
                 let representative = members
@@ -197,6 +192,113 @@ pub(super) fn finalists(
         .collect()
 }
 
+fn screening_order(
+    targets: &[Target],
+    active: &[Row],
+    results: &BTreeMap<String, Vec<Value>>,
+    parallel: usize,
+) -> Vec<Target> {
+    let mut order = trial_order(targets, active, parallel);
+    if order.len() <= parallel {
+        return order;
+    }
+    // Start expensive work early. Among similar costs, prefer targets whose
+    // outcome has already differed between profiles in this network session.
+    let mut costs = BTreeMap::<(&str, &str, &str), (u64, bool, bool)>::new();
+    for row in results.values().flatten() {
+        let (Some(group), Some(name), Some(url)) = (
+            row["group"].as_str(),
+            row["name"].as_str(),
+            row["url"].as_str(),
+        ) else {
+            continue;
+        };
+        let entry = costs.entry((group, name, url)).or_default();
+        entry.0 = entry
+            .0
+            .max(row["total_ms"].as_f64().unwrap_or_default() as u64);
+        entry.1 |= row["state"] == "OK";
+        entry.2 |= row["state"] != "OK";
+    }
+    order.sort_by_cached_key(|t| {
+        let (cost_ms, success, failure) = costs
+            .get(&(t.group.as_str(), t.name.as_str(), t.url.as_str()))
+            .copied()
+            .unwrap_or_default();
+        std::cmp::Reverse((cost_ms / 250, success && failure, cost_ms))
+    });
+    order
+}
+
+fn redundant_retries(
+    primary: &str,
+    completed: &BTreeMap<String, Vec<Value>>,
+    first: &[Value],
+    pending: &BTreeSet<String>,
+    controls: &[Target],
+    clean: &BTreeMap<String, f64>,
+) -> bool {
+    if controls.len() < 2 || pending.is_empty() {
+        return false;
+    }
+    let Some(reference) = completed.get(primary) else {
+        return false;
+    };
+    if reference.len() != first.len() {
+        return false;
+    }
+    // Optimistic bound: every pending retry succeeds. A second attempt can
+    // never count as first-try success or restore a previously failed control.
+    let mut best_case = first.to_vec();
+    for row in &mut best_case {
+        let key = format!(
+            "{}|{}|{}",
+            row["group"].as_str().unwrap_or(""),
+            row["name"].as_str().unwrap_or(""),
+            row["url"].as_str().unwrap_or("")
+        );
+        if pending.contains(&key) {
+            row["state"] = json!("OK");
+            row["tries"] = json!(2);
+            row["certificate_validated"] = json!(true);
+            row["code"] = json!("200");
+            row["tcp_ms"] = json!(1.);
+            row["tls_ms"] = json!(1.);
+        }
+    }
+    let upper = crate::selection_latency::availability_rank(&best_case);
+    let healthy = |rows: &[Value]| controls.iter().all(|t| control_ok(t, rows, clean));
+    if !healthy(reference) {
+        return false;
+    }
+    let stronger: Vec<_> = completed
+        .iter()
+        .filter(|(id, rows)| {
+            id.as_str() != primary
+                && healthy(rows)
+                && crate::selection_latency::availability_rank(rows) > upper
+        })
+        .map(|(_, rows)| rows)
+        .collect();
+    if stronger.len() < 3 {
+        return false;
+    }
+    let possible_gains = gains::improvements(reference, &best_case, clean, Panel::Services);
+    // One stronger profile must cover the entire set, to retain an equally
+    // reliable representative if the shortlist adds candidates for those gains.
+    possible_gains.is_empty()
+        || stronger.into_iter().any(|rows| {
+            let covered = gains::improvements(reference, rows, clean, Panel::Services);
+            possible_gains.is_subset(&covered)
+                && possible_gains.is_disjoint(&gains::improvements(
+                    rows,
+                    &best_case,
+                    clean,
+                    Panel::Services,
+                ))
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn screen(
     context: &RunContext<'_>,
@@ -216,7 +318,9 @@ pub(super) fn screen(
         .filter(|r| keys.contains(&r.key()))
         .cloned()
         .collect();
-    let mut results = BTreeMap::from([(settings.get("alt").to_owned(), probe_details(&active))]);
+    let primary = settings.get("alt");
+    let mut results = BTreeMap::from([(primary.to_owned(), probe_details(&active))]);
+    let mut skipped_retries = BTreeMap::new();
     let mut schedule: Vec<_> = pool
         .iter()
         .filter(|s| s.id != settings.get("alt"))
@@ -250,6 +354,8 @@ pub(super) fn screen(
         let mut info = metadata.clone();
         info["Stage"] = json!("quick-screen");
         info["StrategyId"] = json!(s.id);
+        let ordered = screening_order(targets, &active, &results, arguments.parallel());
+        let launch_clock = Instant::now();
         let child = launch(
             context,
             settings,
@@ -257,15 +363,44 @@ pub(super) fn screen(
             false,
             engine_budget(targets.len(), arguments, false)?,
         );
+        context.record_phase("quick-screen", |times| {
+            times.launch_ms += launch_clock.elapsed().as_secs_f64() * 1000.
+        });
         let result = run_trial(child, |engine| {
-            measured(
+            let first = first_pass(
                 context,
-                targets,
+                &ordered,
                 arguments,
                 engine,
                 &info,
+                arguments.parallel().into(),
+            )?;
+            let retry_plan = retries::Plan::new(
+                &first,
                 clean,
                 &BTreeSet::new(),
+                arguments.retry_parallel() < arguments.parallel(),
+            );
+            if controls_stable && !retry_plan.first.is_empty() {
+                let pending = retry_plan
+                    .first
+                    .union(&retry_plan.reserve)
+                    .cloned()
+                    .collect();
+                if redundant_retries(
+                    primary,
+                    &results,
+                    &probe_details(&first),
+                    &pending,
+                    controls,
+                    clean,
+                ) {
+                    skipped_retries.insert(s.id.clone(), retry_plan.first.len());
+                    return Ok((first, false));
+                }
+            }
+            finish_measurement(
+                context, &ordered, arguments, engine, &info, clean, first, retry_plan,
             )
         });
         if let Some((rows, _)) = context.candidate(&s.id, settings.get("alt"), result)? {
@@ -304,7 +439,8 @@ pub(super) fn screen(
         completed
     };
     let report = json!({"targets":targets.iter().map(Target::key).collect::<Vec<_>>(),"screened":pool.len(),
-        "elapsed_ms":start.elapsed().as_secs_f64()*1000.,"controls_stable":stable,"controls":reliable.iter().map(Target::key).collect::<Vec<_>>(),"finalists":chosen.iter().map(|s|&s.id).collect::<Vec<_>>(),"details":results});
+        "retry_pruning":RETRY_PRUNING,
+        "elapsed_ms":start.elapsed().as_secs_f64()*1000.,"controls_stable":stable,"controls":reliable.iter().map(Target::key).collect::<Vec<_>>(),"finalists":chosen.iter().map(|s|&s.id).collect::<Vec<_>>(),"skipped_retries_by_profile":skipped_retries,"details":results});
     Ok((chosen, reliable, report))
 }
 
@@ -327,6 +463,100 @@ mod tests {
                 peer: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn skipping_retries_needs_three_dominating_profiles_and_healthy_controls() {
+        let controls = controls_panel();
+        let clean = BTreeMap::from([("a".into(), 40.), ("b".into(), 40.)]);
+        let mut good = vec![
+            row("Clean", "a", true),
+            row("Clean", "b", true),
+            row("YouTube", "web", true),
+        ];
+        let mut failed = good.clone();
+        failed[2]["state"] = json!("FAIL");
+        let key = "YouTube|web|https://web.example/".to_owned();
+        let retry = BTreeSet::from([key]);
+        let mut finished = BTreeMap::from([
+            ("p".into(), good.clone()),
+            ("1".into(), good.clone()),
+            ("2".into(), good.clone()),
+        ]);
+        assert!(!redundant_retries(
+            "p", &finished, &failed, &retry, &controls, &clean
+        ));
+        finished.insert("3".into(), good.clone());
+        assert!(redundant_retries(
+            "p", &finished, &failed, &retry, &controls, &clean
+        ));
+        assert!(!redundant_retries(
+            "p",
+            &finished,
+            &failed,
+            &retry,
+            &controls[..1],
+            &clean
+        ));
+        good[0]["state"] = json!("FAIL");
+        finished.insert("p".into(), good);
+        assert!(!redundant_retries(
+            "p", &finished, &failed, &retry, &controls, &clean
+        ));
+    }
+
+    #[test]
+    fn skipping_retries_requires_one_stronger_profile_covering_all_possible_gains() {
+        let controls = controls_panel();
+        let clean = BTreeMap::from([("a".into(), 40.), ("b".into(), 40.)]);
+        let reference = vec![
+            row("Clean", "a", true),
+            row("Clean", "b", true),
+            row("YouTube", "web", false),
+            row("YouTube", "video", false),
+            row("YouTube", "cdn", true),
+            row("YouTube", "image", true),
+        ];
+        let mut first = reference.clone();
+        first[4]["state"] = json!("FAIL");
+        first[5]["state"] = json!("FAIL");
+        let pending = BTreeSet::from([
+            "YouTube|web|https://web.example/".to_owned(),
+            "YouTube|video|https://video.example/".to_owned(),
+        ]);
+        let mut web = reference.clone();
+        web[2]["state"] = json!("OK");
+        let mut video = reference.clone();
+        video[3]["state"] = json!("OK");
+        let mut finished = BTreeMap::from([
+            ("p".into(), reference),
+            ("1".into(), web.clone()),
+            ("2".into(), video),
+            ("3".into(), web.clone()),
+        ]);
+        assert!(!redundant_retries(
+            "p", &finished, &first, &pending, &controls, &clean
+        ));
+        web[3]["state"] = json!("OK");
+        finished.insert("3".into(), web);
+        assert!(redundant_retries(
+            "p", &finished, &first, &pending, &controls, &clean
+        ));
+
+        // One candidate has already proved a stable first response. An
+        // existing recovery on retry is weaker evidence for that action.
+        first[2]["state"] = json!("OK");
+        let mut still_pending = pending;
+        still_pending.remove("YouTube|web|https://web.example/");
+        finished.get_mut("3").unwrap()[2]["tries"] = json!(2);
+        assert!(!redundant_retries(
+            "p",
+            &finished,
+            &first,
+            &still_pending,
+            &controls,
+            &clean
+        ));
     }
 
     #[test]
@@ -412,6 +642,155 @@ mod tests {
             finalists(&pool, "5", &results, &clean, &controls_panel()),
             pool
         );
+    }
+
+    #[test]
+    #[ignore = "requires ZAPRET_QUICK_REPLAY_DIR with recorded reports and first-attempt journals"]
+    fn replay_quick_retries() {
+        use std::io::{BufRead, BufReader};
+        let dir = PathBuf::from(std::env::var_os("ZAPRET_QUICK_REPLAY_DIR").unwrap());
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if path.extension().is_none_or(|ext| ext != "json")
+                || !name
+                    .strip_prefix("test-native-")
+                    .is_some_and(|id| id.len() == 32)
+                || !path.with_extension("jsonl").is_file()
+            {
+                continue;
+            }
+            let report: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let quick = &report["quick_screen"];
+            let Some(control_keys) = quick["controls"].as_array() else {
+                continue;
+            };
+            if quick["controls_stable"] != true || control_keys.len() < 2 {
+                continue;
+            }
+            let primary = report["primary"].as_str().unwrap();
+            let details: BTreeMap<String, Vec<Value>> =
+                serde_json::from_value(quick["details"].clone()).unwrap();
+            let base: Vec<Row> = serde_json::from_value(report["base"].clone()).unwrap();
+            let clean = baseline(&base);
+            let as_targets = |rows: &[Value]| -> Vec<Target> {
+                rows.iter()
+                    .map(|row| serde_json::from_value(row.clone()).unwrap())
+                    .collect()
+            };
+            let known = as_targets(&details[primary]);
+            let starting_controls = select_controls(&known, &base);
+            let controls: Vec<_> = control_keys
+                .iter()
+                .filter_map(|key| known.iter().find(|t| key == t.key().as_str()))
+                .cloned()
+                .collect();
+            assert_eq!(controls.len(), control_keys.len());
+            assert!(controls.iter().all(|target| {
+                starting_controls
+                    .iter()
+                    .any(|start| start.key() == target.key())
+            }));
+            let pool: Vec<_> = details
+                .keys()
+                .map(|id| Strategy {
+                    id: id.clone(),
+                    ..Default::default()
+                })
+                .collect();
+            let recorded_finalists = finalists(&pool, primary, &details, &clean, &controls[..2]);
+            let mut services_only = details.clone();
+            for rows in services_only.values_mut() {
+                rows.retain(|row| row["group"] != "DPI");
+            }
+            assert_eq!(
+                finalists(&pool, primary, &services_only, &clean, &controls[..2]),
+                recorded_finalists,
+                "{name}: screening without DPI probes changed the finalists",
+            );
+            let mut first = BTreeMap::<String, Vec<Row>>::new();
+            let mut retries = BTreeMap::<String, (f64, f64, usize)>::new();
+            let mut order = Vec::new();
+            for line in
+                BufReader::new(std::fs::File::open(path.with_extension("jsonl")).unwrap()).lines()
+            {
+                let v: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                if v["Stage"] != "quick-screen" {
+                    continue;
+                }
+                let id = v["StrategyId"].as_str().unwrap().to_owned();
+                if v["Attempt"] == 2 {
+                    let start = v["StartedMs"].as_f64().unwrap();
+                    let finish = v["ObservedMs"].as_f64().unwrap();
+                    let interval = retries.entry(id).or_insert((start, finish, 0));
+                    interval.0 = start.min(interval.0);
+                    interval.1 = finish.max(interval.1);
+                    interval.2 += 1;
+                    continue;
+                }
+                assert_eq!(v["Attempt"], 1);
+                if !first.contains_key(&id) {
+                    order.push(id.clone());
+                }
+                first
+                    .entry(id)
+                    .or_default()
+                    .push(serde_json::from_value(v).unwrap());
+            }
+            assert_eq!(order.len() + 1, pool.len());
+            let mut simulated = BTreeMap::from([(primary.to_owned(), details[primary].clone())]);
+            let mut saved = 0;
+            let mut profiles = 0;
+            let mut retry_wall_ms = 0.;
+            for id in order {
+                let initial = &first[&id];
+                let planned = retries::Plan::new(initial, &clean, &BTreeSet::new(), true);
+                let pending: BTreeSet<String> =
+                    planned.first.union(&planned.reserve).cloned().collect();
+                let values = probe_details(initial);
+                let skip = redundant_retries(
+                    primary,
+                    &simulated,
+                    &values,
+                    &pending,
+                    &starting_controls,
+                    &clean,
+                );
+                if skip {
+                    if let Some(&(start, end, count)) = retries.get(&id) {
+                        saved += count;
+                        retry_wall_ms += end - start;
+                        profiles += 1;
+                    } else {
+                        assert!(quick["skipped_retries_by_profile"].get(&id).is_some());
+                    }
+                }
+                simulated.insert(id.clone(), if skip { values } else { details[&id].clone() });
+            }
+            assert_eq!(
+                recorded_finalists,
+                finalists(&pool, primary, &simulated, &clean, &controls[..2]),
+                "{name}",
+            );
+            let recovered = |rows: &BTreeMap<String, Vec<Value>>| -> BTreeSet<_> {
+                rows.values()
+                    .flat_map(|profile| {
+                        gains::improvements(&details[primary], profile, &clean, Panel::Services)
+                    })
+                    .collect()
+            };
+            assert_eq!(recovered(&details), recovered(&simulated), "{name}");
+            println!(
+                "{name}: {} profiles, {profiles} redundant retry batches ({saved} recorded requests, {retry_wall_ms:.0} ms of measured retry windows)",
+                pool.len()
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "No compatible reports in {}", dir.display());
     }
 
     #[test]

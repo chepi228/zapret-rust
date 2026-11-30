@@ -8,14 +8,20 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use windows_sys::Win32::System::WindowsProgramming::{
+    QueryInterruptTimePrecise, QueryUnbiasedInterruptTimePrecise,
+};
 use zapret_platform::NetworkEvents;
 
 #[derive(Debug)]
-struct Interrupted(PathBuf);
+struct Interrupted {
+    log: PathBuf,
+    suspended_ms: Option<u64>,
+}
 
 impl fmt::Display for Interrupted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Автоподбор прерван. Отчёт {}", self.0.display())
+        write!(f, "Автоподбор прерван. Отчёт {}", self.log.display())
     }
 }
 
@@ -23,12 +29,24 @@ impl fmt::Display for Interrupted {
 /// run may use the recovered connection, with a new baseline and journal.
 pub(super) fn run_with_recovery(
     original: &Value,
+    run: impl FnMut() -> Result<Value>,
+    observe: impl FnMut() -> Result<Value>,
+    pause: impl FnMut(Duration) -> Result<()>,
+    announce: impl FnMut(bool) -> Result<()>,
+) -> Result<Value> {
+    run_with_clock(original, run, observe, pause, announce, SleepBias::measure)
+}
+
+fn run_with_clock(
+    original: &Value,
     mut run: impl FnMut() -> Result<Value>,
     mut observe: impl FnMut() -> Result<Value>,
-    mut pause: impl FnMut() -> Result<()>,
-    mut announce: impl FnMut() -> Result<()>,
+    mut pause: impl FnMut(Duration) -> Result<()>,
+    mut announce: impl FnMut(bool) -> Result<()>,
+    mut sleep_bias: impl FnMut() -> SleepBias,
 ) -> Result<Value> {
     let started = Instant::now();
+    let initial_bias = sleep_bias();
     let first = match run() {
         Ok(value) => return Ok(value),
         Err(error) => error,
@@ -39,20 +57,47 @@ pub(super) fn run_with_recovery(
     let Some(key) = original["key"].as_str().filter(|key| !key.is_empty()) else {
         return Err(first);
     };
+    let mut suspended_ms = interrupted
+        .suspended_ms
+        .or_else(|| sleep_bias().suspended_since(initial_bias));
+    let mut attempts = 0;
     let mut consecutive = 0;
-    for _ in 0..6 {
-        pause()?;
-        if observe().is_ok_and(|v| v["known"] == true && v["key"] == key) {
+    loop {
+        let (limit, delay) = if suspended_ms.is_some() {
+            (20, 500)
+        } else {
+            (6, 250)
+        };
+        if attempts == limit {
+            break;
+        }
+        pause(Duration::from_millis(delay))?;
+        let observed = observe();
+        // The network can disappear before Windows enters standby. Discard
+        // both the preceding sample and any read that straddled the transition.
+        if suspended_ms.is_none()
+            && let Some(milliseconds) = sleep_bias().suspended_since(initial_bias)
+        {
+            suspended_ms = Some(milliseconds);
+            attempts = 0;
+            consecutive = 0;
+            continue;
+        }
+        attempts += 1;
+        if observed.is_ok_and(|v| v["known"] == true && v["key"] == key) {
             consecutive += 1;
             if consecutive == 2 {
-                announce()?;
+                announce(suspended_ms.is_some())?;
                 let before_restart = started.elapsed();
                 let mut report = run().with_context(|| {
                     format!("Повторный автоподбор завершился ошибкой. Первая остановка: {first:#}")
                 })?;
                 report["network_recovery"] = json!({"restarted":true,
                     "prior_elapsed_ms":before_restart.as_millis(),
-                    "previous_report":interrupted.0.file_name().and_then(|name| name.to_str())});
+                    "previous_report":interrupted.log.file_name().and_then(|name| name.to_str())});
+                if let Some(suspended_ms) = suspended_ms {
+                    report["network_recovery"]["suspended_ms"] = json!(suspended_ms);
+                }
                 if report["elapsed_ms"].is_number() {
                     report["elapsed_ms"] = json!(started.elapsed().as_secs_f64() * 1000.);
                 }
@@ -138,7 +183,9 @@ pub(crate) fn last_interruption(root: &Path) -> Result<Option<(DateTime<Utc>, St
             })
             .map(|(_, label)| *label)
             .collect::<Vec<_>>();
-        let cause = if !record["after"].is_object() {
+        let cause = if record["suspended_ms"].as_u64().is_some() {
+            "Windows вышла из сна во время замера".into()
+        } else if !record["after"].is_object() {
             "Windows не подтвердила состояние сети".into()
         } else if changes.is_empty() {
             "Изменилось подключение".into()
@@ -158,8 +205,43 @@ pub(crate) fn last_interruption(root: &Path) -> Result<Option<(DateTime<Utc>, St
     }))
 }
 
+#[derive(Clone, Copy)]
+struct SleepBias {
+    minimum: u64,
+    maximum: u64,
+}
+
+impl SleepBias {
+    fn measure() -> Self {
+        let (mut before, mut awake, mut after) = (0, 0, 0);
+        // Bound the difference because the thread can be descheduled between
+        // reading the inclusive and exclusive Windows interrupt clocks.
+        unsafe {
+            QueryInterruptTimePrecise(&mut before);
+            QueryUnbiasedInterruptTimePrecise(&mut awake);
+            QueryInterruptTimePrecise(&mut after);
+        }
+        Self::between(before, awake, after)
+    }
+
+    fn between(before: u64, awake: u64, after: u64) -> Self {
+        Self {
+            minimum: before.saturating_sub(awake),
+            maximum: after.saturating_sub(awake),
+        }
+    }
+
+    fn suspended_since(self, initial: Self) -> Option<u64> {
+        // The interrupt clocks count in 100 ns units. Allow a small margin
+        // for clock sampling before treating the increase as a power transition.
+        let milliseconds = self.minimum.saturating_sub(initial.maximum) / 10_000;
+        (milliseconds >= 250).then_some(milliseconds)
+    }
+}
+
 pub(super) struct Monitor {
     original: Value,
+    initial_sleep_bias: SleepBias,
     events: Option<NetworkEvents>,
     previous: Cell<Option<(Instant, u64)>>,
     reads: Cell<u64>,
@@ -176,6 +258,7 @@ impl Monitor {
     pub(super) fn new(original: &Value) -> Self {
         Self {
             original: original.clone(),
+            initial_sleep_bias: SleepBias::measure(),
             events: NetworkEvents::subscribe(),
             previous: Cell::new(None),
             reads: Cell::new(0),
@@ -188,7 +271,52 @@ impl Monitor {
         self.events.as_ref().map(NetworkEvents::generation)
     }
 
+    pub(super) fn check_resume(&self, journal: &Path) -> Result<()> {
+        self.check_sleep_bias(journal, SleepBias::measure())
+    }
+
+    fn check_sleep_bias(&self, journal: &Path, sample: SleepBias) -> Result<()> {
+        if let Some(milliseconds) = sample.suspended_since(self.initial_sleep_bias) {
+            return self.interrupt(
+                journal,
+                anyhow::anyhow!("Компьютер вышел из сна во время измерения"),
+                None,
+                Some(milliseconds),
+            );
+        }
+        Ok(())
+    }
+
+    fn interrupt(
+        &self,
+        journal: &Path,
+        error: anyhow::Error,
+        after: Option<&Value>,
+        suspended_ms: Option<u64>,
+    ) -> Result<()> {
+        let mut record = json!({"Stage":"network-interrupted","ObservedUtc":chrono::Utc::now(),"reason":format!("{error:#}"),
+            "before":self.original["key_parts"],"after":after,
+            "network_monitor":self.metrics(),"journal":journal.file_name().and_then(|name| name.to_str())});
+        if let Some(suspended_ms) = suspended_ms {
+            record["suspended_ms"] = json!(suspended_ms);
+        }
+        let log = journal.with_extension("network.json");
+        zapret_core::atomic_write(&log, &serde_json::to_vec_pretty(&record)?).with_context(
+            || {
+                format!(
+                    "{error:#}. Не удалось сохранить причину в {}",
+                    log.display()
+                )
+            },
+        )?;
+        Journal::open(journal)
+            .and_then(|mut file| file.append(&record))
+            .with_context(|| format!("{error:#}. Не удалось дополнить журнал замеров"))?;
+        Err(error.context(Interrupted { log, suspended_ms }))
+    }
+
     pub(super) fn check(&self, app: &App, journal: &Path, fresh: bool) -> Result<()> {
+        self.check_resume(journal)?;
         let generation = self.generation().unwrap_or(0);
         if self.previous.get().is_some_and(|(last, old)| {
             !needs_read(
@@ -205,6 +333,7 @@ impl Monitor {
         let current = measurement_network(app);
         self.reads.set(self.reads.get() + 1);
         self.duration.set(self.duration.get() + start.elapsed());
+        self.check_resume(journal)?;
         let checked = current
             .as_ref()
             .map_err(|e| anyhow::anyhow!("{e:#}"))
@@ -221,22 +350,12 @@ impl Monitor {
                 }
             });
         if let Err(error) = checked {
-            let record = json!({"Stage":"network-interrupted","ObservedUtc":chrono::Utc::now(),"reason":format!("{error:#}"),
-                "before":self.original["key_parts"],"after":current.as_ref().ok().map(|v| &v["key_parts"]),
-                "network_monitor":self.metrics(),"journal":journal.file_name().and_then(|name| name.to_str())});
-            let log = journal.with_extension("network.json");
-            zapret_core::atomic_write(&log, &serde_json::to_vec_pretty(&record)?).with_context(
-                || {
-                    format!(
-                        "{error:#}. Не удалось сохранить причину в {}",
-                        log.display()
-                    )
-                },
-            )?;
-            Journal::open(journal)
-                .and_then(|mut file| file.append(&record))
-                .with_context(|| format!("{error:#}. Не удалось дополнить журнал замеров"))?;
-            return Err(error.context(Interrupted(log)));
+            return self.interrupt(
+                journal,
+                error,
+                current.as_ref().ok().map(|v| &v["key_parts"]),
+                None,
+            );
         }
         self.previous.set(Some((start, generation)));
         Ok(())
@@ -252,7 +371,10 @@ impl Monitor {
 mod tests {
     use super::*;
     fn interrupted() -> anyhow::Error {
-        anyhow::anyhow!("sample changed").context(Interrupted(PathBuf::from("trial.network.json")))
+        anyhow::anyhow!("sample changed").context(Interrupted {
+            log: PathBuf::from("trial.network.json"),
+            suspended_ms: None,
+        })
     }
 
     #[test]
@@ -278,11 +400,13 @@ mod tests {
             &home,
             || runs.next().unwrap(),
             || Ok(samples.next().unwrap()),
-            || {
+            |delay| {
+                assert_eq!(delay, Duration::from_millis(250));
                 pauses += 1;
                 Ok(())
             },
-            || {
+            |after_sleep| {
+                assert!(!after_sleep);
                 restarts += 1;
                 Ok(())
             },
@@ -312,8 +436,8 @@ mod tests {
                     reads += 1;
                     current.clone().map_err(anyhow::Error::msg)
                 },
-                || Ok(()),
-                || panic!("unstable connection must not restart"),
+                |_| Ok(()),
+                |_| panic!("unstable connection must not restart"),
             );
             assert!(result.unwrap_err().is::<Interrupted>());
             assert_eq!(reads, 6);
@@ -322,8 +446,8 @@ mod tests {
             &home,
             || Err(interrupted()),
             || panic!(),
-            || anyhow::bail!("cancelled"),
-            || panic!(),
+            |_| anyhow::bail!("cancelled"),
+            |_| panic!(),
         );
         assert_eq!(cancelled.unwrap_err().to_string(), "cancelled");
     }
@@ -335,8 +459,8 @@ mod tests {
             &home,
             || anyhow::bail!("engine stopped"),
             || panic!(),
-            || panic!(),
-            || panic!(),
+            |_| panic!(),
+            |_| panic!(),
         );
         assert_eq!(original.unwrap_err().to_string(), "engine stopped");
         let mut runs = 0;
@@ -347,11 +471,165 @@ mod tests {
                 Err(interrupted())
             },
             || Ok(home.clone()),
-            || Ok(()),
-            || Ok(()),
+            |_| Ok(()),
+            |_| Ok(()),
         );
         assert!(format!("{:#}", failed.unwrap_err()).contains("Повторный автоподбор"));
         assert_eq!(runs, 2);
+    }
+
+    #[test]
+    fn descheduling_does_not_look_like_sleep_and_sleep_discards_the_old_run() {
+        const TICKS_PER_MS: u64 = 10_000;
+        let sample = |before, awake, after| {
+            SleepBias::between(
+                before * TICKS_PER_MS,
+                awake * TICKS_PER_MS,
+                after * TICKS_PER_MS,
+            )
+        };
+        let home = json!({"known":true,"key":"home","key_parts":{"interfaces":"PRIVATE"}});
+        let mut monitor = Monitor::new(&home);
+        monitor.initial_sleep_bias = sample(15_000, 10_000, 15_001);
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path().join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let journal = runtime.join("test-native-00000000000000000000000000000001.jsonl");
+        // Both clocks advanced while the thread waited. Uncertainty in the
+        // first and last calls bounds the offset even with long descheduling.
+        monitor
+            .check_sleep_bias(&journal, sample(31_000, 30_000, 101_000))
+            .unwrap();
+        monitor
+            .check_sleep_bias(&journal, sample(125_200, 120_000, 125_201))
+            .unwrap();
+        assert!(!journal.exists());
+
+        let awake = sample(153_200, 120_000, 153_201);
+        let mut runs = 0;
+        let mut reads = 0;
+        let result = run_with_recovery(
+            &home,
+            || {
+                runs += 1;
+                if runs == 1 {
+                    monitor.check_sleep_bias(&journal, awake)?;
+                    panic!("samples taken before sleep must not be committed");
+                }
+                let mut fresh = Monitor::new(&home);
+                fresh.initial_sleep_bias = awake;
+                fresh.check_sleep_bias(&journal, sample(164_200, 131_000, 164_201))?;
+                Ok(json!({"run_id":"fresh","rows":[2]}))
+            },
+            || {
+                reads += 1;
+                Ok(if reads < 10 {
+                    json!({"known":false})
+                } else {
+                    home.clone()
+                })
+            },
+            |delay| {
+                assert_eq!(delay, Duration::from_millis(500));
+                Ok(())
+            },
+            |after_sleep| {
+                assert!(after_sleep);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((runs, reads), (2, 11));
+        assert_eq!(result["rows"], json!([2]));
+        assert_eq!(result["network_recovery"]["suspended_ms"], 28_199);
+        let record: Value =
+            serde_json::from_slice(&fs::read(journal.with_extension("network.json")).unwrap())
+                .unwrap();
+        assert_eq!(record["suspended_ms"], 28_199);
+        assert_eq!(record["Stage"], "network-interrupted");
+        let summary = last_interruption(temp.path()).unwrap().unwrap().1;
+        assert!(!summary.contains("PRIVATE"));
+        assert!(summary.contains("вышла из сна"));
+    }
+
+    #[test]
+    fn windows_interrupt_clock_is_available_in_the_controller() {
+        let start = SleepBias::measure();
+        assert!(start.maximum >= start.minimum);
+    }
+
+    #[test]
+    fn network_loss_before_standby_uses_the_resume_window_and_discards_old_reads() {
+        let home = json!({"known":true,"key":"home"});
+        let reads = Cell::new(0);
+        let mut pauses = Vec::new();
+        let mut runs = 0;
+        let report = run_with_clock(
+            &home,
+            || {
+                runs += 1;
+                if runs == 1 {
+                    return Err(interrupted());
+                }
+                assert_eq!(reads.get(), 11);
+                Ok(json!({"run_id":"fresh","rows":[2]}))
+            },
+            || {
+                reads.set(reads.get() + 1);
+                Ok(if matches!(reads.get(), 1 | 2 | 10 | 11) {
+                    home.clone()
+                } else {
+                    json!({"known":false})
+                })
+            },
+            |delay| {
+                pauses.push(delay.as_millis());
+                Ok(())
+            },
+            |after_sleep| {
+                assert!(after_sleep);
+                Ok(())
+            },
+            || {
+                let bias_ms = if reads.get() < 2 { 5_000 } else { 14_097 };
+                SleepBias::between(bias_ms * 10_000, 0, bias_ms * 10_000)
+            },
+        )
+        .unwrap();
+        assert_eq!(runs, 2);
+        assert_eq!(pauses[..2], [250; 2]);
+        assert_eq!(pauses[2..], [500; 9]);
+        assert_eq!(report["network_recovery"]["suspended_ms"], 9_097);
+        assert_eq!(
+            report["network_recovery"]["previous_report"],
+            "trial.network.json"
+        );
+    }
+
+    #[test]
+    fn sleep_recovery_wait_is_bounded_and_rejects_a_different_network() {
+        let home = json!({"known":true,"key":"home"});
+        let mut reads = 0;
+        let result = run_with_recovery(
+            &home,
+            || {
+                Err(anyhow::anyhow!("system resumed").context(Interrupted {
+                    log: PathBuf::from("trial.network.json"),
+                    suspended_ms: Some(15_000),
+                }))
+            },
+            || {
+                reads += 1;
+                Ok(json!({"known":true,"key":"other"}))
+            },
+            |delay| {
+                assert_eq!(delay, Duration::from_millis(500));
+                Ok(())
+            },
+            |_| panic!("a different network must not restart the run"),
+        );
+        assert!(result.unwrap_err().is::<Interrupted>());
+        assert_eq!(reads, 20);
     }
 
     #[test]

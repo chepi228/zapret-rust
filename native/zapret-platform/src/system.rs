@@ -18,7 +18,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    NetworkManagement::IpHelper::*,
+    NetworkManagement::{IpHelper::*, Ndis::TUNNEL_TYPE_TEREDO},
     Networking::{WinHttp::*, WinSock::*},
     System::{Diagnostics::ToolHelp::*, Registry::*},
 };
@@ -393,7 +393,7 @@ pub(crate) fn adapters() -> Result<Value> {
                 || lower
                     .split([' ', '-', '_'])
                     .any(|x| x == "tun" || x == "wg");
-            rows.push(json!({"id":crate::wifi::interface_id(&a.Luid),"index":a.Anonymous1.Anonymous.IfIndex,"ipv6_index":a.Ipv6IfIndex,"name":name,"description":description,"up":a.OperStatus==1,"if_type":a.IfType,"mtu":a.Mtu,"addresses":addresses,"dns_servers":dns,"dns_suffix":text16(a.DnsSuffix),"gateways":gateways,"ipv4_metric":a.Ipv4Metric,"ipv6_metric":a.Ipv6Metric,"tun":tun}));
+            rows.push(json!({"id":crate::wifi::interface_id(&a.Luid),"index":a.Anonymous1.Anonymous.IfIndex,"ipv6_index":a.Ipv6IfIndex,"name":name,"description":description,"up":a.OperStatus==1,"if_type":a.IfType,"tunnel_type":a.TunnelType,"mtu":a.Mtu,"addresses":addresses,"dns_servers":dns,"dns_suffix":text16(a.DnsSuffix),"gateways":gateways,"ipv4_metric":a.Ipv4Metric,"ipv6_metric":a.Ipv6Metric,"tun":tun}));
             cur = a.Next;
         }
         rows.sort_by_key(|x| x["index"].as_u64());
@@ -563,12 +563,55 @@ fn read_proxy(include_listeners: bool) -> Result<Value> {
 fn network_key_parts(data: &Value) -> Value {
     let mut interfaces = Vec::new();
     let mut resolvers = Vec::new();
+    let mut routes: Vec<_> = data["routes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|route| {
+            let ip = route["destination"]
+                .as_str()
+                .and_then(|s| s.parse::<IpAddr>().ok());
+            let local = route["protocol"] == MIB_IPPROTO_LOCAL;
+            match ip {
+                Some(ip) if ip.is_multicast() || ip.is_loopback() => false,
+                Some(IpAddr::V6(ip)) => {
+                    !ip.is_unicast_link_local() && !(local && route["prefix_length"] == 128)
+                }
+                Some(IpAddr::V4(ip)) => {
+                    !ip.is_link_local() && !(local && route["prefix_length"] == 32)
+                }
+                None => true,
+            }
+        })
+        .collect();
     let identified_profile = data["profiles"].as_array().is_some_and(|profiles| {
         profiles
             .iter()
             .any(|profile| profile["id"].as_str().is_some_and(|id| !id.is_empty()))
     });
     for row in data["adapters"].as_array().into_iter().flatten() {
+        // A Teredo client can go idle mid-test. Exclude its built-in on-link
+        // prefix only when the interface adds no gateways, DNS or other routes.
+        if row["tunnel_type"] == TUNNEL_TYPE_TEREDO
+            && row["gateways"].as_array().is_some_and(Vec::is_empty)
+            && row["dns_servers"].as_array().is_some_and(Vec::is_empty)
+            && row["dns_suffix"] == ""
+        {
+            let belongs = |route: &Value| {
+                route["interface_index"].as_u64().is_some_and(|index| {
+                    index != 0 && (row["index"] == index || row["ipv6_index"] == index)
+                })
+            };
+            if routes.iter().filter(|route| belongs(route)).all(|route| {
+                route["destination"] == "2001::"
+                    && route["prefix_length"] == 32
+                    && route["next_hop"] == "::"
+                    && route["protocol"] == MIB_IPPROTO_NETMGMT
+            }) {
+                routes.retain(|route| !belongs(route));
+                continue;
+            }
+        }
         if row["up"] != true || row["if_type"] == IF_TYPE_SOFTWARE_LOOPBACK {
             continue;
         }
@@ -641,27 +684,6 @@ fn network_key_parts(data: &Value) -> Value {
     }
     interfaces.sort_by_cached_key(ToString::to_string);
     resolvers.sort_by_cached_key(ToString::to_string);
-    let routes: Vec<_> = data["routes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|route| {
-            let ip = route["destination"]
-                .as_str()
-                .and_then(|s| s.parse::<IpAddr>().ok());
-            let local = route["protocol"] == MIB_IPPROTO_LOCAL;
-            match ip {
-                Some(ip) if ip.is_multicast() || ip.is_loopback() => false,
-                Some(IpAddr::V6(ip)) => {
-                    !ip.is_unicast_link_local() && !(local && route["prefix_length"] == 128)
-                }
-                Some(IpAddr::V4(ip)) => {
-                    !ip.is_link_local() && !(local && route["prefix_length"] == 32)
-                }
-                None => true,
-            }
-        })
-        .collect();
     let mut profiles: Vec<_> = data["profiles"]
         .as_array()
         .into_iter()
@@ -753,6 +775,51 @@ mod tests {
             .push(json!({"index":9,"up":false,"name":"Bluetooth"}));
         sample["profiles"][0]["name"] = json!("Wi-Fi 2");
         assert_eq!(before, network_key_parts(&sample));
+    }
+
+    fn network_with_teredo() -> Value {
+        let mut network = network_sample();
+        network["adapters"].as_array_mut().unwrap().push(json!({
+            "id":"teredo","index":0,"ipv6_index":7,"up":true,
+            "tunnel_type":TUNNEL_TYPE_TEREDO,"mtu":1280,"ipv6_metric":75,
+            "gateways":[],"dns_servers":[],"dns_suffix":"",
+            "addresses":[{"address":"2001:0:1:2::3","prefix_length":64}]
+        }));
+        network["routes"].as_array_mut().unwrap().push(json!({
+            "interface_index":7,"destination":"2001::","prefix_length":32,
+            "next_hop":"::","metric":256,"protocol":MIB_IPPROTO_NETMGMT
+        }));
+        network
+    }
+
+    #[test]
+    fn teredo_disappearing_mid_test_keeps_the_same_network() {
+        let mut network = network_with_teredo();
+        let expected = network_key_parts(&network_sample());
+        assert_eq!(network_key_parts(&network), expected);
+        network["adapters"][1]["up"] = json!(false);
+        assert_eq!(network_key_parts(&network), expected);
+    }
+
+    #[test]
+    fn teredo_is_counted_when_it_changes_routes_or_dns() {
+        let network = network_with_teredo();
+        let baseline = network_key_parts(&network);
+        for (path, replacement) in [
+            (
+                "/routes/2",
+                json!({"interface_index":7,"destination":"::","prefix_length":0,
+                    "next_hop":"::","metric":256,"protocol":MIB_IPPROTO_NETMGMT}),
+            ),
+            ("/routes/2/destination", json!("2001:db8::")),
+            ("/adapters/1/gateways", json!(["fe80::2"])),
+            ("/adapters/1/dns_servers", json!(["2001:db8::53"])),
+            ("/adapters/1/tunnel_type", json!(0)),
+        ] {
+            let mut changed = network.clone();
+            *changed.pointer_mut(path).unwrap() = replacement;
+            assert_ne!(network_key_parts(&changed), baseline, "{path}");
+        }
     }
 
     #[test]

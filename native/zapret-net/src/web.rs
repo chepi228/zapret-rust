@@ -25,6 +25,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use zapret_platform::{OwnedChild, RunOptions, run_owned, terminate_owned};
+mod media_cdn;
 mod playback;
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,6 +45,8 @@ struct Row {
     error: String,
     elapsed_ms: f64,
     sample: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_state: Option<&'static str>,
     encoded_bytes: Option<f64>,
     session_restarted: bool,
     evidence: String,
@@ -53,6 +56,8 @@ struct Row {
     trust_source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     playback: Option<playback::Sample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_cdn: Option<media_cdn::Summary>,
 }
 fn row(
     target: &Target,
@@ -114,9 +119,11 @@ fn row(
         error: String::new(),
         elapsed_ms,
         sample: 1,
+        cache_state: None,
         encoded_bytes: None,
         session_restarted: false,
         playback: None,
+        media_cdn: None,
         evidence: if mode == "BrowserPlayback" {
             "PresentedVideoFrames"
         } else if mode.starts_with("Browser") {
@@ -603,6 +610,7 @@ struct Cdp {
     sequence: u64,
     session: String,
     events: VecDeque<Value>,
+    media_cdn: Option<media_cdn::Observer>,
 }
 impl Cdp {
     async fn receive(&mut self, deadline: Instant) -> Result<Value> {
@@ -613,7 +621,14 @@ impl Cdp {
                 .context("DevTools connection closed")??;
             match message {
                 Message::Text(text) => {
-                    return serde_json::from_str(&text).context("invalid DevTools JSON");
+                    let parsed: Value =
+                        serde_json::from_str(&text).context("invalid DevTools JSON")?;
+                    if parsed["sessionId"] == self.session
+                        && let Some(observer) = self.media_cdn.as_mut()
+                    {
+                        observer.observe(&parsed);
+                    }
+                    return Ok(parsed);
                 }
                 Message::Ping(_) | Message::Pong(_) => continue,
                 _ => bail!("DevTools sent non-text data or closed"),
@@ -795,6 +810,7 @@ async fn browser(
     path: Option<&Path>,
     timeout_ms: u64,
     visits: u64,
+    playback: playback::Options,
 ) -> Result<Vec<Row>> {
     let Some(path) = path else {
         return Ok(vec![row(target, mode, "", 0, false, 0., "Unavailable")]);
@@ -812,12 +828,14 @@ async fn browser(
         "--disable-sync",
         "--disable-background-networking",
         "--disable-component-update",
-        "--no-proxy-server",
         "--remote-debugging-address=127.0.0.1",
         "--remote-debugging-port=0",
     ]
     .map(OsString::from)
     .into();
+    if !playback.system_proxy {
+        args.push("--no-proxy-server".into());
+    }
     args.push(format!("--user-data-dir={}", profile.path().display()).into());
     if mode == "BrowserTcp" {
         args.push("--disable-quic".into())
@@ -826,13 +844,14 @@ async fn browser(
         args.push("--mute-audio".into());
     }
     args.push("about:blank".into());
+    let visit_ms = timeout_ms + playback.window_ms;
     let (identity_send, identity_receive) = std::sync::mpsc::channel();
     let worker = thread::spawn(move || {
         let child = OwnedChild::spawn(
             &executable,
             &args,
             &RunOptions {
-                timeout: Duration::from_millis(timeout_ms * (visits + 1) + 2000),
+                timeout: Duration::from_millis(timeout_ms + visit_ms * visits + 2000),
                 max_output_bytes: 4 * 1024 * 1024,
                 desktop_user: true,
                 ..Default::default()
@@ -867,6 +886,7 @@ async fn browser(
             sequence: 0,
             session: String::new(),
             events: VecDeque::new(),
+            media_cdn: None,
         });
         let connection = cdp.as_mut().context("DevTools socket")?;
         let created = connection
@@ -886,7 +906,10 @@ async fn browser(
         for (method, params) in [
             ("Page.enable", json!({})),
             ("Network.enable", json!({})),
-            ("Network.setCacheDisabled", json!({"cacheDisabled":true})),
+            (
+                "Network.setCacheDisabled",
+                json!({"cacheDisabled":playback.window_ms == 0}),
+            ),
             ("Network.setBypassServiceWorker", json!({"bypass":true})),
         ] {
             connection.command(method, params, startup).await?;
@@ -895,8 +918,18 @@ async fn browser(
             sample = visit;
             navigating = true;
             connection.events.clear();
+            if playback.window_ms > 0 && visit > 1 {
+                connection
+                    .command(
+                        "Page.navigate",
+                        json!({"url":"about:blank"}),
+                        Instant::now() + Duration::from_millis(timeout_ms),
+                    )
+                    .await?;
+                connection.events.clear();
+            }
             let visit_start = Instant::now();
-            let deadline = visit_start + Duration::from_millis(timeout_ms);
+            let deadline = visit_start + Duration::from_millis(visit_ms);
             navigation = Navigation {
                 url: target.url.clone(),
                 ..Default::default()
@@ -927,6 +960,17 @@ async fn browser(
                 .as_str()
                 .context("missing navigation loader")?
                 .into();
+            if mode == "BrowserPlayback" {
+                connection.media_cdn =
+                    media_cdn::Observer::for_target(&target.url, &navigation.loader);
+                if let Some(observer) = connection.media_cdn.as_mut() {
+                    for event in &connection.events {
+                        if event["sessionId"] == connection.session {
+                            observer.observe(event);
+                        }
+                    }
+                }
+            }
             while !navigation.done {
                 let event = if let Some(event) = connection.events.pop_front() {
                     event
@@ -962,9 +1006,15 @@ async fn browser(
             if mode == "BrowserPlayback" {
                 answer.complete = false;
                 if answer.state == "OK" {
-                    let media =
-                        playback::measure(connection, &target.url, &navigation.frame, deadline)
-                            .await?;
+                    let media = playback::measure(
+                        connection,
+                        &target.url,
+                        &navigation.frame,
+                        visit_start,
+                        deadline,
+                        playback,
+                    )
+                    .await?;
                     answer.complete = media.confirmed();
                     answer.state = if answer.complete { "OK" } else { "UNKNOWN" }.into();
                     answer.reason = media.reason.clone();
@@ -972,6 +1022,10 @@ async fn browser(
                     answer.playback = Some(media);
                 }
             }
+            answer.media_cdn = connection
+                .media_cdn
+                .take()
+                .and_then(media_cdn::Observer::summary);
             rows.push(answer);
         }
         Ok::<(), anyhow::Error>(())
@@ -997,6 +1051,10 @@ async fn browser(
         answer.error = text;
         answer.final_url = navigation.url;
         answer.encoded_bytes = navigation.encoded;
+        answer.media_cdn = cdp
+            .as_mut()
+            .and_then(|connection| connection.media_cdn.take())
+            .and_then(media_cdn::Observer::summary);
         rows.push(answer);
     }
     if let Some(connection) = &mut cdp {
@@ -1047,11 +1105,27 @@ async fn browser(
         && matches!(rows[0].reason.as_str(), "Timeout" | "ControllerError")
     {
         // A timed-out WebSocket may no longer carry the second sample: use a fresh bounded profile.
-        let retries = Box::pin(browser(target, mode, Some(path), timeout_ms, 1)).await?;
+        let retries = Box::pin(browser(target, mode, Some(path), timeout_ms, 1, playback)).await?;
         for mut retry in retries {
             retry.sample = 2;
             retry.session_restarted = true;
             rows.push(retry);
+        }
+    }
+    if playback.window_ms > 0 {
+        let warmed = rows
+            .first()
+            .is_some_and(|r| r.sample == 1 && r.complete && r.state == "OK");
+        for row in &mut rows {
+            row.cache_state = Some(if row.session_restarted {
+                "ColdRestart"
+            } else if row.sample == 1 {
+                "ColdProfile"
+            } else if warmed {
+                "WarmProfile"
+            } else {
+                "WarmupUnconfirmed"
+            });
         }
     }
     Ok(rows)
@@ -1121,6 +1195,32 @@ pub(crate) fn run(root: &Path, args: &Value) -> Result<Value> {
     {
         bail!("invalid web modes")
     }
+    let window_ms = d::integer(args, "playback_window_ms", 0, 0, 120_000)?;
+    let height = args
+        .get("playback_height")
+        .map(|h| match h.as_u64() {
+            Some(n @ (360 | 480 | 720 | 1080)) => Ok(n as u32),
+            _ => anyhow::bail!("expected playback height 360, 480, 720 or 1080"),
+        })
+        .transpose()?;
+    let system_proxy = args
+        .get("browser_system_proxy")
+        .map(|v| v.as_bool().context("browser_system_proxy must be boolean"))
+        .transpose()?
+        .unwrap_or(false);
+    if ((window_ms > 0 || height.is_some() || system_proxy)
+        && (modes.as_slice() != ["BrowserPlayback"] || targets.len() != 1))
+        || (window_ms > 0) != height.is_some()
+    {
+        bail!(
+            "playback comparison requires one browser video, a measurement window and a resolution"
+        );
+    }
+    let playback = playback::Options {
+        window_ms,
+        height,
+        system_proxy,
+    };
     let capabilities = capabilities(
         root,
         args,
@@ -1150,6 +1250,7 @@ pub(crate) fn run(root: &Path, args: &Value) -> Result<Value> {
                             capabilities.browser_path.as_deref(),
                             timeout_ms,
                             visits,
+                            playback,
                         )
                         .await
                     }
@@ -1178,6 +1279,6 @@ pub(crate) fn run(root: &Path, args: &Value) -> Result<Value> {
     let after = d::context(root);
     let quic = rows.iter().any(|row| row.quic_confirmed);
     Ok(
-        json!({"schema":1,"kind":"WebVerification","mode":"Advisory","started_utc_ms":started,"finished_utc_ms":d::now(),"proxy_mode":"Direct","capabilities":capabilities,"context_before":before,"context_after":after,"connection_state":d::context_state(&before,&after),"quic":if quic{"Observed"}else{"Unconfirmed"},"rows":rows}),
+        json!({"schema":1,"kind":"WebVerification","mode":"Advisory","started_utc_ms":started,"finished_utc_ms":d::now(),"proxy_mode":if system_proxy{"BrowserSystemSettings"}else{"Direct"},"capabilities":capabilities,"context_before":before,"context_after":after,"connection_state":d::context_state(&before,&after),"quic":if quic{"Observed"}else{"Unconfirmed"},"rows":rows}),
     )
 }

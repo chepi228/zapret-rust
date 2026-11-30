@@ -10,6 +10,18 @@ use browser::{Media, Reader};
 const REQUIRED_MS: u64 = 5000;
 const REQUIRED_FRAMES: u64 = 10;
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const RESUME_DELAY: Duration = Duration::from_secs(1);
+
+fn enough_playback(played_ms: u64, frames: u64, observed_ms: u64, window_ms: u64) -> bool {
+    played_ms >= REQUIRED_MS.max(window_ms) && frames >= REQUIRED_FRAMES && observed_ms >= window_ms
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Options {
+    pub(super) window_ms: u64,
+    pub(super) height: Option<u32>,
+    pub(super) system_proxy: bool,
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Sample {
@@ -17,14 +29,29 @@ pub(super) struct Sample {
     played_ms: u64,
     presented_frames: u64,
     stalls: u64,
+    stalled_ms: u64,
+    first_frame_ms: Option<u64>,
+    observed_window_ms: u64,
+    requested_window_ms: u64,
+    requested_height: Option<u32>,
+    last_height: Option<u32>,
+    paused_at_end: Option<bool>,
+    resume_attempted: bool,
     document_url: String,
 }
 
 impl Sample {
     pub(super) fn confirmed(&self) -> bool {
         self.reason == "PlaybackObserved"
-            && self.played_ms >= REQUIRED_MS
-            && self.presented_frames >= REQUIRED_FRAMES
+            && enough_playback(
+                self.played_ms,
+                self.presented_frames,
+                self.observed_window_ms,
+                self.requested_window_ms,
+            )
+            && self
+                .requested_height
+                .is_none_or(|h| Some(h) == self.last_height)
     }
 }
 
@@ -35,6 +62,8 @@ struct Progress {
     frames: u64,
     stalls: u64,
     stalled_since: Option<Instant>,
+    stalled: Duration,
+    window_start: Option<Instant>,
 }
 
 impl Progress {
@@ -49,13 +78,18 @@ impl Progress {
             {
                 *self = Self::default();
             } else {
-                self.played_ms += delta.max(0.0);
+                if frames > last_frames {
+                    self.played_ms += delta.max(0.0);
+                }
                 self.frames += frames - last_frames;
-                if delta < 10.0 && !media.paused && !media.ended {
+                if (delta < 10.0 || frames == last_frames) && !media.paused && !media.ended {
                     let since = *self.stalled_since.get_or_insert(then);
                     let threshold = since + Duration::from_secs(1);
                     if then < threshold && now >= threshold {
                         self.stalls += 1;
+                        self.stalled += now - since;
+                    } else if then >= threshold {
+                        self.stalled += now - then;
                     }
                 } else {
                     self.stalled_since = None;
@@ -63,23 +97,62 @@ impl Progress {
             }
         }
         self.previous = Some((now, position, frames));
+        if frames > 0 {
+            self.window_start.get_or_insert(now);
+        }
+    }
+
+    fn window_ms(&self) -> u64 {
+        self.window_start
+            .zip(self.previous)
+            .map_or(0, |(start, (end, _, _))| (end - start).as_millis() as u64)
     }
 }
 
-#[derive(Default)]
 struct Observation {
+    origin: Instant,
+    options: Options,
+    first_frame_ms: Option<u64>,
+    last_height: Option<u32>,
     document: Option<i64>,
     url: String,
     video: Option<(i64, String)>,
     play_promise: Option<String>,
+    height_requested: bool,
+    paused_since: Option<Instant>,
+    paused_at_end: Option<bool>,
+    resume_attempted: bool,
     progress: Progress,
 }
 
 impl Observation {
+    fn new(origin: Instant, options: Options) -> Self {
+        Self {
+            origin,
+            options,
+            first_frame_ms: None,
+            last_height: None,
+            document: None,
+            url: String::new(),
+            video: None,
+            play_promise: None,
+            height_requested: false,
+            paused_since: None,
+            paused_at_end: None,
+            resume_attempted: false,
+            progress: Progress::default(),
+        }
+    }
+
     fn clear_video(&mut self) {
         self.video = None;
         self.play_promise = None;
+        self.height_requested = false;
+        self.paused_since = None;
+        self.paused_at_end = None;
         self.progress = Progress::default();
+        self.first_frame_ms = None;
+        self.last_height = None;
     }
 
     fn select_video(&mut self, node: i64, source: &str) -> bool {
@@ -101,8 +174,71 @@ impl Observation {
             played_ms: self.progress.played_ms as u64,
             presented_frames: self.progress.frames,
             stalls: self.progress.stalls,
+            stalled_ms: self.progress.stalled.as_millis() as u64,
+            first_frame_ms: self.first_frame_ms,
+            observed_window_ms: self.progress.window_ms(),
+            requested_window_ms: self.options.window_ms,
+            requested_height: self.options.height,
+            last_height: self.last_height,
+            paused_at_end: self.paused_at_end,
+            resume_attempted: self.resume_attempted,
             document_url: self.url,
         }
+    }
+
+    fn observe(&mut self, now: Instant, media: &Media, frames: u64) -> Poll {
+        self.last_height = Some(media.video_height);
+        if frames > 0 {
+            self.first_frame_ms
+                .get_or_insert_with(|| (now - self.origin).as_millis() as u64);
+        }
+        if self.options.height.is_some_and(|h| h != media.video_height) {
+            return if self.progress.window_start.is_some() {
+                Poll::Finish("QualityChanged")
+            } else if media.ended {
+                Poll::Finish("QualityUnconfirmed")
+            } else {
+                Poll::Continue
+            };
+        }
+        self.progress.observe(now, media, frames);
+        if enough_playback(
+            self.progress.played_ms as u64,
+            self.progress.frames,
+            self.progress.window_ms(),
+            self.options.window_ms,
+        ) {
+            Poll::Finish("PlaybackObserved")
+        } else if media.ended {
+            Poll::Finish("PlaybackUnconfirmed")
+        } else {
+            Poll::Continue
+        }
+    }
+
+    fn resume_due(&mut self, now: Instant, media: &Media) -> bool {
+        self.paused_at_end = Some(media.paused);
+        if !media.paused || media.ended || media.seeking {
+            self.paused_since = None;
+            return false;
+        }
+        let since = *self.paused_since.get_or_insert(now);
+        if self.resume_attempted
+            || self.play_promise.is_some()
+            || self.first_frame_ms.is_none()
+            || now.duration_since(since) < RESUME_DELAY
+        {
+            return false;
+        }
+        self.resume_attempted = true;
+        true
+    }
+}
+
+#[cfg(test)]
+impl Default for Observation {
+    fn default() -> Self {
+        Self::new(Instant::now(), Options::default())
     }
 }
 
@@ -198,6 +334,15 @@ async fn poll(
             .start(&video, player.as_deref().filter(|_| media.paused))
             .await?;
     }
+    if !state.height_requested
+        && media.video_height > 0
+        && let (Some(player), Some(height)) = (player.as_deref(), state.options.height)
+    {
+        state.height_requested = true;
+        if height != media.video_height {
+            reader.request_height(player, height).await?;
+        }
+    }
     if let Some(promise) = &state.play_promise {
         match reader.play_status(promise).await? {
             browser::PlayStatus::Blocked => return Ok(Poll::Finish("InteractionRequired")),
@@ -208,24 +353,18 @@ async fn poll(
     if media.error.is_some() {
         return Ok(Poll::Finish("MediaError"));
     }
+    if state.resume_due(Instant::now(), &media) {
+        state.play_promise = reader.start(&video, player.as_deref()).await?;
+    }
     if media.seeking || media.video_width == 0 || media.current_src.is_empty() {
         state.progress = Progress::default();
         return Ok(Poll::Continue);
     }
 
     if let Some(frames) = reader.presented_frames(&video).await? {
-        state.progress.observe(Instant::now(), &media, frames);
-        if state.progress.played_ms >= REQUIRED_MS as f64
-            && state.progress.frames >= REQUIRED_FRAMES
-        {
-            return Ok(Poll::Finish("PlaybackObserved"));
-        }
-        if media.ended {
-            return Ok(Poll::Finish("PlaybackUnconfirmed"));
-        }
-    } else {
-        state.progress = Progress::default();
+        return Ok(state.observe(Instant::now(), &media, frames));
     }
+    state.progress = Progress::default();
     Ok(Poll::Continue)
 }
 
@@ -233,7 +372,9 @@ pub(super) async fn measure(
     cdp: &mut Cdp,
     target: &str,
     frame: &str,
+    origin: Instant,
     deadline: Instant,
+    options: Options,
 ) -> Result<Sample> {
     let target = Url::parse(target)?;
     let expected = if youtube_host(&target) {
@@ -249,7 +390,7 @@ pub(super) async fn measure(
     } else {
         None
     };
-    let mut state = Observation::default();
+    let mut state = Observation::new(origin, options);
     let mut reader = Reader::new(cdp, frame, deadline);
     let until = deadline - Duration::from_millis(350);
     let result = loop {
@@ -266,7 +407,14 @@ pub(super) async fn measure(
             Err(error) => break Err(error),
         }
         if Instant::now() >= until {
-            let reason = if state.video.is_some() {
+            let reason = if options.height.is_some()
+                && state.first_frame_ms.is_some()
+                && state.progress.window_start.is_none()
+            {
+                "QualityUnconfirmed"
+            } else if state.first_frame_ms.is_some() && state.paused_at_end == Some(true) {
+                "PlayerPaused"
+            } else if state.video.is_some() {
                 "PlaybackUnconfirmed"
             } else {
                 "NoVideo"

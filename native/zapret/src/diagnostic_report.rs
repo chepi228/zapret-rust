@@ -53,6 +53,9 @@ fn playback_result(row: &Value) -> String {
         Some("PlayerUnavailable") => "YouTube сообщил, что ролик недоступен",
         Some("UnexpectedVideo") => "браузер открыл другую страницу или другой ролик",
         Some("MediaError") => "браузер сообщил об ошибке воспроизведения",
+        Some("PlayerPaused") => "проигрыватель остановился после первого кадра",
+        Some("QualityChanged") => "в течение проверки изменилась высота видео",
+        Some("QualityUnconfirmed") => "заданную высоту видео подтвердить не удалось",
         Some("NoVideo") => "браузер не обнаружил проигрыватель с тестовым роликом",
         Some("Unavailable") => "браузер для проверки не найден",
         Some("Timeout") => "истекло время ожидания страницы или проигрывателя",
@@ -60,6 +63,15 @@ fn playback_result(row: &Value) -> String {
         _ => "воспроизведение не подтверждено",
     };
     let mut result = verdict.to_owned();
+    if let Some(cache) = row["cache_state"].as_str() {
+        let label = match cache {
+            "ColdProfile" => "первый запуск",
+            "WarmProfile" => "повтор в том же профиле",
+            "ColdRestart" => "браузер перезапущен",
+            _ => "прогрев не подтверждён",
+        };
+        result.push_str(&format!(" · {label}"));
+    }
     if let (Some(ms), Some(frames), Some(stalls)) = (
         sample["played_ms"].as_u64(),
         sample["presented_frames"].as_u64(),
@@ -70,6 +82,47 @@ fn playback_result(row: &Value) -> String {
             " · {:.1} с · показано кадров {frames} · пауз от 1 с {stalls}",
             ms as f64 / 1000.0
         ));
+    }
+    if let Some(ms) = sample["first_frame_ms"].as_u64() {
+        result.push_str(&format!(" · первый кадр обнаружен через {ms} мс"));
+    }
+    if let (Some(window), Some(stalled), Some(height)) = (
+        sample["observed_window_ms"].as_u64(),
+        sample["stalled_ms"].as_u64(),
+        sample["requested_height"].as_u64(),
+    ) {
+        result.push_str(&format!(
+            " · окно {:.1} с для {height}p · суммарные паузы {:.1} с",
+            window as f64 / 1000.,
+            stalled as f64 / 1000.
+        ));
+    }
+    let cdn = &row["media_cdn"];
+    if let Some(statuses) = cdn["http_statuses"].as_object() {
+        let counts: Vec<_> = statuses
+            .iter()
+            .filter_map(|(status, count)| {
+                let status = status.parse::<u16>().ok()?;
+                let count = count.as_u64()?;
+                ((100..=599).contains(&status) && count > 0).then(|| format!("{status} × {count}"))
+            })
+            .collect();
+        if !counts.is_empty() {
+            result.push_str(&format!(" · HTTP медиасервера {}", counts.join(", ")));
+        } else if cdn["requests"].as_u64().is_some_and(|count| count > 0)
+            && cdn["failed_before_response"] == 0
+        {
+            result.push_str(" · HTTP-ответ на медиазапросы не наблюдался");
+        }
+    }
+    if let Some(failed) = cdn["failed_before_response"]
+        .as_u64()
+        .filter(|count| *count > 0)
+    {
+        result.push_str(&format!(" · сбоев до HTTP-ответа {failed}"));
+    }
+    if cdn["limit_reached"] == true {
+        result.push_str(" · достигнут лимит наблюдений медиазапросов");
     }
     if row["cleanup_complete"] == false {
         result.push_str(" · временный профиль браузера не удалось полностью закрыть");
@@ -85,9 +138,55 @@ pub fn render(kind: &str, value: &Value) -> String {
         "voice" => "Discord Voice",
         "latency" => "Задержка подключения",
         "provider" => "Провайдер",
+        "scenario" => "Наблюдение в приложении",
         _ => "Проверка подключения",
     };
     let mut lines = vec![title.to_owned()];
+    if kind == "scenario" {
+        let scenario = match value["action"].as_str() {
+            Some("nba-city") => "NBA 2K City",
+            Some("nba-match") => "Матч NBA 2K",
+            Some("discord-voice") => "Звонок Discord",
+            _ => "Сообщение Telegram",
+        };
+        let status = match value["observation"].as_str() {
+            Some("Completed") => "действие выполнено",
+            Some("Failed") => "действие сорвалось",
+            Some("Both") => "звук в обе стороны",
+            Some("OnlyReceive") => "слышит только пользователь",
+            Some("OnlySend") => "слышит только собеседник",
+            Some("None") => "звука нет",
+            _ => "результат неизвестен",
+        };
+        lines.push(format!(
+            "{scenario}: {status}. По отметкам пользователя {:.2} с.",
+            value["elapsed_ms"].as_u64().unwrap_or(0) as f64 / 1000.
+        ));
+        let load = match value["load"].as_str() {
+            Some("Download") => "загрузка",
+            Some("Upload") => "отдача",
+            Some("Both") => "загрузка и отдача",
+            Some("Idle") => "без нагрузки",
+            _ => "не указана",
+        };
+        lines.push(format!(
+            "Нагрузка: {load}. Маршрут приложения определяют его обычные настройки."
+        ));
+        let metrics = &value["client_metrics"];
+        if let Some(peer) = metrics["server_or_relay"].as_str() {
+            lines.push(format!("Сервер или реле: {peer}"));
+        }
+        for (field, label, unit) in [
+            ("rtt_ms", "RTT", "мс"),
+            ("jitter_ms", "Джиттер", "мс"),
+            ("loss_percent", "Потери", "%"),
+            ("audible_interruptions", "Обрывы", ""),
+        ] {
+            if let Some(n) = metrics[field].as_f64() {
+                lines.push(format!("{label}: {n} {unit}"));
+            }
+        }
+    }
     if let Some(state) = value["connection_state"].as_str() {
         lines.push(format!("Подключение: {}", observed(&json!(state))));
     }
@@ -260,7 +359,8 @@ pub fn publish(root: &Path, kind: &str, mut value: Value) -> Result<Value> {
             "youtube",
             "voice",
             "provider",
-            "latency"
+            "latency",
+            "scenario"
         ]
         .contains(&kind),
         "Неизвестный вид отчёта"

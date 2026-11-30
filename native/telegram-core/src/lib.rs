@@ -18,6 +18,12 @@ const MAX_CLIENTS: usize = 96;
 const CLIENT_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn run(config: Config) -> Result<()> {
+    run_with_metrics(config, None)
+}
+
+pub type MetricsSink = Arc<dyn Fn(serde_json::Value) -> Result<()> + Send + Sync>;
+
+pub fn run_with_metrics(config: Config, sink: Option<MetricsSink>) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -25,11 +31,19 @@ pub fn run(config: Config) -> Result<()> {
             let listener = TcpListener::bind(config.listener_addr())
                 .await
                 .context("Не удалось открыть локальный порт Telegram")?;
-            serve(config, listener).await
+            serve_with_metrics(config, listener, sink).await
         })
 }
 
 pub async fn serve(config: Config, listener: TcpListener) -> Result<()> {
+    serve_with_metrics(config, listener, None).await
+}
+
+async fn serve_with_metrics(
+    config: Config,
+    listener: TcpListener,
+    sink: Option<MetricsSink>,
+) -> Result<()> {
     ensure!(
         listener.local_addr()?.ip().is_loopback(),
         "Telegram listener must be loopback"
@@ -38,6 +52,25 @@ pub async fn serve(config: Config, listener: TcpListener) -> Result<()> {
     let clients = Arc::new(Semaphore::new(MAX_CLIENTS));
     let mut tasks = JoinSet::new();
     router.maintain(&mut tasks);
+    if let Some(sink) = sink {
+        let observed = router.clone();
+        tasks.spawn(async move {
+            let mut last = None;
+            loop {
+                let value = observed.metrics();
+                if last.as_ref() != Some(&value) {
+                    let write = sink.clone();
+                    let copy = value.clone();
+                    match tokio::task::spawn_blocking(move || write(copy)).await {
+                        Ok(Ok(())) => last = Some(value),
+                        Ok(Err(_)) => {}
+                        Err(_) => break,
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
     loop {
         tokio::select! {
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},

@@ -9,11 +9,13 @@ mod maintenance;
 mod menu;
 mod presentation;
 mod provider_report;
+mod required_actions;
 mod selection;
 mod selection_decision;
 mod selection_latency;
 mod selection_learning;
 mod selection_ui;
+mod service_quality;
 mod settings_control;
 mod snapshot;
 mod telegram_control;
@@ -78,8 +80,12 @@ fn verify_controller_hash(identity: &ControllerIdentity, current: &str) -> Resul
     Ok(())
 }
 
-pub(crate) fn ensure_snapshot_current(snapshot: &snapshot::Snapshot) -> Result<()> {
-    snapshot.assert_current()?;
+pub(crate) fn ensure_snapshot_current(snapshot: &snapshot::Snapshot, full: bool) -> Result<()> {
+    if full {
+        snapshot.assert_current()?;
+    } else {
+        snapshot.assert_pinned_current()?;
+    }
     let identity = controller_identity()?;
     #[cfg(windows)]
     if let Some(hash) = snapshot.pinned_source_hash(&identity.path) {
@@ -144,20 +150,22 @@ fn run() -> Result<()> {
     }
     if let Action::Probe {
         parallel,
+        unpinned_limit,
         deadline_ms,
         ca_file,
         post_file,
     } = action
     {
         let result = (|| {
-            zapret_net::run_stdio(zapret_net::BatchOptions {
+            let options = zapret_net::BatchOptions {
                 parallel,
                 deadline_ms,
                 ca_file,
                 post_body: post_file
                     .map(|path| zapret_core::read_bounded(&path, 65536))
                     .transpose()?,
-            })
+            };
+            zapret_net::run_stdio_with_unpinned_limit(options, unpinned_limit)
         })();
         if let Err(error) = result {
             eprintln!("zapret-rust probe: {error:#}");
@@ -503,6 +511,16 @@ impl App {
             }
             Action::Integrity => maintenance::integrity(&self.root),
             Action::Test(arguments) => selection::run(self, &arguments),
+            Action::CheckCurrent => selection::current::check(self),
+            Action::CheckCurrentWorker { budget_ms } => {
+                selection::current::check_worker(self, budget_ms)
+            }
+            Action::ProfileMediaWorker { action, extended } => {
+                selection::current::media_worker(self, action, extended)
+            }
+            Action::RequiredActions { actions, clear } => {
+                selection::current::configure(self, actions, clear)
+            }
             Action::Lab(arguments) => lab::run(self, &arguments),
             Action::ComparisonReport {
                 file,
@@ -532,19 +550,23 @@ impl App {
             Action::Autotune { force } => maintenance::autotune(self, force),
             Action::ConnectionCheck(arguments) => self.network("connection", arguments),
             Action::Webcheck(arguments) => self.network("webcheck", arguments),
-            Action::YoutubeCheck => {
-                let result = zapret_net::diagnostics(
-                    &self.root,
-                    "webcheck",
-                    &json!({
-                        "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
-                        "modes": ["BrowserPlayback"], "visits": 1, "timeout_ms": 30000
-                    }),
-                )?;
+            Action::YoutubeCheck { extended, height } => {
+                let result = service_quality::youtube(&self.root, extended, height)?;
                 diagnostic_report::publish(&self.root, "youtube", result)
             }
+            Action::Scenario { action } => service_quality::manual(self, &action),
             Action::Voicecheck(arguments) => self.network("voice", arguments),
             Action::Latency(arguments) => self.network("latency", arguments),
+            Action::LoadBench {
+                listen,
+                peer,
+                token,
+                seconds,
+                rounds,
+                engine_pid,
+            } => {
+                zapret_net::load_bench(listen, peer, token.as_deref(), seconds, rounds, engine_pid)
+            }
             Action::ProviderCheck(arguments) => provider_report::run(self, &arguments),
             Action::ProviderInfo(arguments) => self.network("provider", arguments),
             Action::Track { process, seconds } => {
@@ -660,7 +682,15 @@ fn parse_arguments(text: Option<String>) -> Result<Value> {
 
 fn engine_setting(key: &str) -> bool {
     [
-        "alt", "auto", "game", "gameapps", "ipset", "gametcp", "gameudp", "autolist",
+        "alt",
+        "auto",
+        "game",
+        "gameapps",
+        "gamecapture",
+        "ipset",
+        "gametcp",
+        "gameudp",
+        "autolist",
     ]
     .iter()
     .any(|candidate| key.eq_ignore_ascii_case(candidate))

@@ -2,7 +2,6 @@ mod checks;
 mod engine_native;
 mod flowseal;
 mod install;
-mod licenses;
 mod memory;
 mod perf;
 mod release_package;
@@ -432,7 +431,18 @@ fn run(action: Action) -> Result<()> {
             let metadata = output_of(&mut cargo)?;
             let sysroot = Build::sysroot()?;
             let output = output.unwrap_or_else(|| root.join("licenses/LICENSE-rust.txt"));
-            licenses::generate(&metadata, &sysroot, &std::path::absolute(output)?)
+            zapret_core::third_party::write_dependency_notices(
+                &metadata,
+                &sysroot,
+                &std::path::absolute(output)?,
+                &[
+                    "zapret",
+                    "zapret-worker",
+                    "zapret-ring-ffi",
+                    "zapret-wincompat",
+                ],
+                "Rust dependencies for the Windows native application",
+            )
         }
         Action::ImportFlowseal {
             source,

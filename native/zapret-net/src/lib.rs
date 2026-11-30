@@ -6,6 +6,7 @@ mod dns;
 mod http;
 mod http3;
 mod latency;
+mod load_bench;
 mod probe;
 mod protocol;
 mod provider;
@@ -21,6 +22,7 @@ use anyhow::{Context, Result, bail};
 pub use diagnostic::diagnostics;
 pub use http::{download, fetch, fetch_with_accept};
 pub use latency::{LatencyOutcome, LatencySample, LatencyStore, LatencyStream, LatencySummary};
+pub use load_bench::{LOAD_WINDOW_SECONDS, run as load_bench};
 pub use probe::validate_jwks;
 pub use protocol::{
     EPIC_JWKS_URL, JWKS_MAX_BYTES, Job, MAX_BODY_LIMIT, Observation, ProbeMode, Stage, TcpAttempt,
@@ -128,7 +130,7 @@ pub fn probe(jobs: &[Job], options: &BatchOptions) -> Result<Vec<Observation>> {
     let targets = protocol::read_jobs(input.as_slice()).map_err(anyhow::Error::msg)?;
     let connector = tls_connector(options.ca_file.as_deref(), &["http/1.1"])?;
     let mut rows = Vec::with_capacity(jobs.len());
-    runtime(batch(targets, options, connector, |row| {
+    runtime(batch(targets, options, None, connector, |row| {
         rows.push(row);
         Ok(())
     }))?;
@@ -136,21 +138,47 @@ pub fn probe(jobs: &[Job], options: &BatchOptions) -> Result<Vec<Observation>> {
 }
 /// Version-1 JSONL through EOF, streaming observations to stdout.
 pub fn run_stdio(options: BatchOptions) -> Result<()> {
+    run_stdio_with_unpinned_limit(options, None)
+}
+
+/// Allow requests with a fixed peer to use spare slots while the DNS-based requests are capped.
+pub fn run_stdio_with_unpinned_limit(
+    options: BatchOptions,
+    unpinned_limit: Option<usize>,
+) -> Result<()> {
     options.validate()?;
+    if unpinned_limit.is_some_and(|limit| !(1..=options.parallel).contains(&limit)) {
+        bail!("unpinned parallelism outside the batch limit");
+    }
     let targets = protocol::read_jobs(std::io::stdin().lock()).map_err(anyhow::Error::msg)?;
     let connector = tls_connector(options.ca_file.as_deref(), &["http/1.1"])?;
     let stdout = std::io::stdout();
     let mut output = stdout.lock();
-    runtime(batch(targets, &options, connector, |row| {
+    runtime(batch(targets, &options, unpinned_limit, connector, |row| {
         serde_json::to_writer(&mut output, &row)?;
         output.write_all(b"\n")?;
         output.flush()?;
         Ok(())
     }))
 }
+
+fn next_probe(
+    queue: &mut VecDeque<protocol::Target>,
+    allow_unpinned: bool,
+) -> Option<protocol::Target> {
+    if allow_unpinned {
+        return queue.pop_front();
+    }
+    let index = queue
+        .iter()
+        .position(|target| target.job.connect_ip.is_some())?;
+    queue.remove(index)
+}
+
 async fn batch(
     jobs: Vec<protocol::Target>,
     options: &BatchOptions,
+    unpinned_limit: Option<usize>,
     connector: tokio_native_tls::TlsConnector,
     mut emit: impl FnMut(Observation) -> Result<()>,
 ) -> Result<()> {
@@ -158,6 +186,7 @@ async fn batch(
     let deadline = start + Duration::from_millis(options.deadline_ms);
     let mut queue: VecDeque<_> = jobs.into();
     let mut running = JoinSet::new();
+    let mut unpinned_running = 0;
     let (cancel, cancellation) = watch::channel(false);
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
@@ -165,10 +194,14 @@ async fn batch(
     let post_body = options.post_body.clone().map(std::sync::Arc::<[u8]>::from);
     loop {
         while running.len() < options.parallel {
-            let Some(target) = queue.pop_front() else {
+            let expired = Instant::now() >= deadline;
+            let allow_unpinned = cancelled
+                || expired
+                || unpinned_running < unpinned_limit.unwrap_or(options.parallel);
+            let Some(target) = next_probe(&mut queue, allow_unpinned) else {
                 break;
             };
-            if cancelled || Instant::now() >= deadline {
+            if cancelled || expired {
                 let mut row = Observation::queued(
                     &target,
                     if cancelled {
@@ -182,7 +215,9 @@ async fn batch(
                 }
                 emit(row)?;
             } else {
-                running.spawn(probe::run_probe(
+                let unpinned = target.job.connect_ip.is_none();
+                unpinned_running += usize::from(unpinned);
+                let task = probe::run_probe(
                     target,
                     connector.clone(),
                     start,
@@ -190,14 +225,19 @@ async fn batch(
                     cancellation.clone(),
                     options.ca_file.clone(),
                     post_body.clone(),
-                ));
+                );
+                running.spawn(async move { (unpinned, task.await) });
             }
         }
         if running.is_empty() {
             return Ok(());
         }
         tokio::select! {
-            result=running.join_next()=>emit(result.context("nonempty probe tasks")?.context("probe task failed")?)?,
+            result=running.join_next()=>{
+                let (unpinned, observation) = result.context("nonempty probe tasks")?.context("probe task failed")?;
+                unpinned_running -= usize::from(unpinned);
+                emit(observation)?;
+            }
             signal=&mut interrupt,if !cancelled=>{signal.context("interrupt handler failed")?;cancelled=true;let _=cancel.send(true);}
         }
     }
@@ -208,6 +248,22 @@ mod tests {
     #[test]
     fn empty_batch_completes_without_network() {
         assert!(probe(&[], &BatchOptions::default()).unwrap().is_empty());
+    }
+    #[test]
+    fn pinned_jobs_can_fill_spare_slots_without_reordering_unpinned_jobs() {
+        let input = br#"{"version":1,"id":"dns-1","url":"https://test.example/"}
+{"version":1,"id":"pinned-1","url":"https://test.example/","connect_ip":"192.0.2.1"}
+{"version":1,"id":"dns-2","url":"https://test.example/"}
+{"version":1,"id":"pinned-2","url":"https://test.example/","connect_ip":"192.0.2.2"}"#;
+        let mut queue = VecDeque::from(protocol::read_jobs(&input[..]).unwrap());
+        for id in ["pinned-1", "pinned-2"] {
+            assert_eq!(next_probe(&mut queue, false).unwrap().job.id, id);
+        }
+        assert!(next_probe(&mut queue, false).is_none());
+        for id in ["dns-1", "dns-2"] {
+            assert_eq!(next_probe(&mut queue, true).unwrap().job.id, id);
+        }
+        assert!(next_probe(&mut queue, true).is_none());
     }
     #[test]
     fn rejects_unknown_kind() {

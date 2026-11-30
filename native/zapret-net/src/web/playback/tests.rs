@@ -6,6 +6,7 @@ fn media(position_ms: u64) -> Media {
         current_src: "clip.webm".into(),
         playback_rate: 1.0,
         video_width: 320,
+        video_height: 180,
         paused: false,
         ended: false,
         seeking: false,
@@ -57,7 +58,99 @@ fn one_stall_per_interval_only_while_playing() {
         );
     }
     assert_eq!(progress.stalls, 2);
+    assert_eq!(progress.stalled, Duration::from_millis(3200));
     assert_eq!(progress.played_ms, 4800.0);
+}
+
+#[test]
+fn extended_samples_require_a_full_observation_at_one_resolution() {
+    let t = Instant::now();
+    let options = Options {
+        window_ms: 120_000,
+        height: Some(720),
+        system_proxy: true,
+    };
+    let mut state = Observation::new(t, options);
+    let mut video = media(0);
+    video.video_height = 360;
+    assert!(matches!(
+        state.observe(t + POLL_INTERVAL, &video, 1),
+        Poll::Continue
+    ));
+    video.video_height = 720;
+    state.observe(t + Duration::from_secs(1), &video, 2);
+    video.current_time = 119.;
+    assert!(matches!(
+        state.observe(t + Duration::from_secs(120), &video, 1802),
+        Poll::Continue
+    ));
+    video.current_time = 120.;
+    assert!(matches!(
+        state.observe(t + Duration::from_secs(121), &video, 1817),
+        Poll::Finish("PlaybackObserved")
+    ));
+    let report = state.sample("PlaybackObserved");
+    assert!(report.confirmed());
+    assert_eq!(report.first_frame_ms, Some(200));
+    assert_eq!(report.observed_window_ms, 120_000);
+    let mut state = Observation::new(t, options);
+    state.observe(t, &video, 5);
+    video.video_height = 480;
+    assert!(matches!(
+        state.observe(t + POLL_INTERVAL, &video, 8),
+        Poll::Finish("QualityChanged")
+    ));
+    assert!(!state.sample("QualityChanged").confirmed());
+}
+
+#[test]
+fn extended_observation_retries_a_persistent_pause_once() {
+    let now = Instant::now();
+    let mut state = Observation::new(
+        now,
+        Options {
+            window_ms: 120_000,
+            height: Some(720),
+            system_proxy: true,
+        },
+    );
+    let mut video = media(0);
+    video.video_height = 720;
+    state.observe(now, &video, 1);
+    video.paused = true;
+    assert!(!state.resume_due(now, &video));
+    assert!(!state.resume_due(now + Duration::from_millis(200), &video));
+    assert!(state.resume_due(now + RESUME_DELAY, &video));
+    assert!(!state.resume_due(now + RESUME_DELAY * 2, &video));
+    assert!(!state.sample("PlayerPaused").confirmed());
+}
+
+#[test]
+fn time_spent_on_pause_or_waiting_for_frames_cannot_confirm_extended_playback() {
+    let start = Instant::now();
+    for (paused, clock_keeps_running) in [(false, false), (true, false), (false, true)] {
+        let mut state = Observation::new(
+            start,
+            Options {
+                window_ms: 120_000,
+                height: Some(720),
+                system_proxy: true,
+            },
+        );
+        let mut video = media(0);
+        video.video_height = 720;
+        state.observe(start, &video, 1);
+        video.current_time = 5.;
+        state.observe(start + Duration::from_secs(5), &video, 121);
+        video.paused = paused;
+        if clock_keeps_running {
+            video.current_time = 120.;
+        }
+        let end = start + Duration::from_secs(120);
+        assert!(matches!(state.observe(end, &video, 121), Poll::Continue));
+        assert_eq!(state.progress.window_ms(), 120_000);
+        assert!(!state.sample("PlaybackObserved").confirmed());
+    }
 }
 
 #[test]

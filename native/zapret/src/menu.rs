@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use zapret_core::{
@@ -295,7 +295,14 @@ fn settings_frame(view: &MenuView, viewport: Viewport, tune: &str, lists: &str) 
             2,
             format!("Автосмена при сбое: {}", on_off(saved.get("auto"))),
         ),
-        (3, format!("Game Filter: {game}")),
+        (
+            3,
+            if saved.service_capture() {
+                "Игровой фильтр: только порты сервисов".into()
+            } else {
+                format!("Game Filter: {game}")
+            },
+        ),
         (4, format!("IPSet: {ipset}")),
         (
             5,
@@ -352,6 +359,7 @@ fn tools_frame(view: &MenuView, viewport: Viewport) -> Frame {
         (11, "DNS, TCP, TLS и HTTP"),
         (12, "Discord Voice"),
         (13, "Воспроизведение YouTube"),
+        (14, "Качество игры, звонка и медиа"),
     ] {
         frame.item(key, text, Tone::Text);
     }
@@ -611,6 +619,8 @@ fn test_frame(viewport: Viewport) -> Frame {
         "Подбор и проверка в браузере",
         "Сравнить две стратегии",
         "Последний результат",
+        "Проверить текущий профиль",
+        "Обязательные действия",
     ]
     .into_iter()
     .enumerate()
@@ -627,6 +637,12 @@ fn choose_test(app: &App) -> Result<Outcome> {
     let Some(choice) = input("Выбор")? else {
         return Ok(Outcome::Back);
     };
+    if choice == "6" {
+        return action(app, Action::CheckCurrent);
+    }
+    if choice == "7" {
+        return choose_required_actions(app);
+    }
     if !matches!(choice.as_str(), "1" | "2" | "3" | "4" | "5") {
         return Ok(Outcome::Back);
     }
@@ -652,6 +668,41 @@ fn choose_test(app: &App) -> Result<Outcome> {
         arguments.compare_b = Some(all[second].id.clone());
     }
     action(app, Action::Test(arguments))
+}
+
+fn choose_required_actions(app: &App) -> Result<Outcome> {
+    use crate::required_actions::{RequiredAction, required};
+    let selected = required(&app.root)?;
+    let mut frame = dialog("Обязательные действия");
+    for (index, &item) in RequiredAction::ALL.iter().enumerate() {
+        let mark = if selected.contains(&item) {
+            "[×]"
+        } else {
+            "[ ]"
+        };
+        frame.item(index + 1, &format!("{mark} {}", item.label()), Tone::Text);
+    }
+    frame.row("  0 — обычный подбор. Enter — назад.", Tone::Secondary);
+    frame.show()?;
+    let Some(choice) = input("Номера через пробел или запятую")? else {
+        return Ok(Outcome::Back);
+    };
+    if choice.trim().is_empty() {
+        return Ok(Outcome::Back);
+    }
+    let clear = choice.trim() == "0";
+    let mut actions = Vec::new();
+    if !clear {
+        for token in choice.split([',', ' ']).filter(|part| !part.is_empty()) {
+            let index = token.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+            let item = index
+                .and_then(|n| RequiredAction::ALL.get(n))
+                .context("Нужен номер действия из списка")?;
+            actions.push(*item);
+        }
+        ensure!(!actions.is_empty(), "Укажите действие из списка");
+    }
+    action(app, Action::RequiredActions { actions, clear })
 }
 
 fn settings(app: &App) -> Result<()> {
@@ -775,6 +826,8 @@ fn game_filter(app: &App) -> Result<Outcome> {
             "Свои порты",
             "Выключить",
             "Выбранные игры (по именам EXE)",
+            "Ограничить захват портами веб-сервисов и голоса",
+            "Вернуть захват настроенных игровых портов",
         ],
     )?;
     let Some(value) = input("Выбор")? else {
@@ -815,6 +868,8 @@ fn game_filter(app: &App) -> Result<Outcome> {
             app.change_settings(&[("game", mode), ("gametcp", &tcp), ("gameudp", &udp)])
         }
         "6" => app.mutate_setting("game", "off"),
+        "8" => app.mutate_setting("gamecapture", "services"),
+        "9" => app.mutate_setting("gamecapture", "configured"),
         "7" => {
             let current = zapret_core::read_settings(&app.root)?;
             console::line(
@@ -961,7 +1016,54 @@ fn tools(app: &App) -> Result<()> {
                 "10" => Action::Webcheck(network_arguments()),
                 "11" => Action::ConnectionCheck(network_arguments()),
                 "12" => return voice_dialog(app),
-                "13" => Action::YoutubeCheck,
+                "13" => Action::YoutubeCheck {
+                    extended: false,
+                    height: 720,
+                },
+                "14" => {
+                    choices(
+                        "Проверка реального действия",
+                        &[
+                            "NBA 2K — время входа в City",
+                            "NBA 2K — матч и статистика клиента",
+                            "Discord — разговор под нагрузкой",
+                            "Telegram — сообщение во время загрузки",
+                            "YouTube — два прохода по две минуты",
+                        ],
+                    )?;
+                    match input("Выбор")?.as_deref() {
+                        Some(n @ ("1" | "2" | "3" | "4")) => Action::Scenario {
+                            action: match n {
+                                "1" => "nba-city",
+                                "2" => "nba-match",
+                                "3" => "discord-voice",
+                                _ => "telegram-message",
+                            }
+                            .into(),
+                        },
+                        Some("5") => {
+                            let Some(value) =
+                                input("Высота видео (360, 480, 720 или 1080; Enter — 720)")?
+                            else {
+                                return Ok(Outcome::Back);
+                            };
+                            if value == "0" {
+                                return Ok(Outcome::Back);
+                            }
+                            let height = if value.is_empty() {
+                                720
+                            } else {
+                                value.parse()?
+                            };
+                            Action::YoutubeCheck {
+                                extended: true,
+                                height,
+                            }
+                        }
+                        Some("" | "0") | None => return Ok(Outcome::Back),
+                        _ => anyhow::bail!("Выберите задачу из списка."),
+                    }
+                }
                 _ => {
                     return shortcut(app, &choice).unwrap_or_else(|| {
                         Err(anyhow::anyhow!(
@@ -1120,6 +1222,8 @@ mod tests {
             "Быстрый подбор и применение (до 18 стратегий)",
             "Все стратегии",
             "Последний результат",
+            "Проверить текущий профиль",
+            "Обязательные действия",
             "Назад",
         ] {
             assert!(text.contains(label), "{text}");
@@ -1203,7 +1307,7 @@ mod tests {
         let settings = settings_frame(&view, viewport, "выкл", "локальные копии").plain();
         assert!(settings.contains("локальные копии"));
         let tools = tools_frame(&view, viewport).plain();
-        for (text, count) in [(&settings, 11), (&tools, 13)] {
+        for (text, count) in [(&settings, 11), (&tools, 14)] {
             for key in 0..=count {
                 assert!(text.contains(&format!(" {key:>2}  ")));
             }
@@ -1223,6 +1327,8 @@ mod tests {
             "start",
             "stop",
             "test",
+            "check-current",
+            "required-actions",
             "settings",
             "compose",
             "strategies",
@@ -1237,6 +1343,7 @@ mod tests {
             "latency",
             "webcheck",
             "youtube-check",
+            "scenario",
             "connection-check",
             "voicecheck",
             "service",

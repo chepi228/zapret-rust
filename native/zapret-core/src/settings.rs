@@ -36,6 +36,9 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub fn service_capture(&self) -> bool {
+        self.get("gamecapture").eq_ignore_ascii_case("services")
+    }
     pub fn get(&self, key: &str) -> &str {
         self.values
             .get(&key.to_ascii_lowercase())
@@ -70,6 +73,18 @@ impl Settings {
                 let apps = selected_game_names(value)?;
                 self.insert_legacy("gameapps", &apps.join("|"));
                 return Ok(());
+            }
+            "gamecapture" => {
+                ensure!(
+                    matches!(value, "configured" | "services"),
+                    "Unknown capture scope"
+                );
+                // Absence is the original scope and preserves existing selection history.
+                if value == "configured" {
+                    self.values
+                        .retain(|k, _| !k.eq_ignore_ascii_case("gamecapture"));
+                    return Ok(());
+                }
             }
             "ipset" => ensure!(
                 ["loaded", "any", "none"].contains(&value),
@@ -115,6 +130,10 @@ impl Settings {
             if !valid_port_list(self.get(key)) {
                 self.values.insert(key.to_owned(), "1024-65535".to_owned());
             }
+        }
+        if !self.service_capture() {
+            self.values
+                .retain(|k, _| !k.eq_ignore_ascii_case("gamecapture"));
         }
         self
     }

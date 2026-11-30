@@ -127,7 +127,7 @@ static void check_case(receive_case which, uint32_t expected_status, uint32_t ex
     assert(event || which == BROKEN_EVENT);
     if (which == IMMEDIATE || which == INVALID_ADDRESSES) write_fixture();
     uint8_t data[128] = {0}, addresses[160] = {0};
-    zapret_capture_batch batch = { sizeof(data), 2, 0 };
+    zapret_capture_batch batch = { sizeof(data), 2, 0, NULL };
     uint32_t status = zapret_win_receive(&ops, reader, event, data, addresses, &batch, &deadline);
     assert(status == expected_status && batch.error == expected_error);
     assert(polls == expected_polls && submissions == expected_submissions && runs == expected_runs);
@@ -142,7 +142,7 @@ static void check_case(receive_case which, uint32_t expected_status, uint32_t ex
         scenario = IMMEDIATE;
         submissions = 0;
         write_fixture();
-        batch = (zapret_capture_batch){ sizeof(data), 2, 0 };
+        batch = (zapret_capture_batch){ sizeof(data), 2, 0, NULL };
         assert(zapret_win_receive(&ops, reader, event, data, addresses, &batch, &deadline) == ZAPRET_BATCH);
         assert(batch.length == sizeof(fixture) && !memcmp(data, fixture, sizeof(fixture)));
     }

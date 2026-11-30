@@ -52,6 +52,7 @@ pub(super) struct Media {
     pub current_time: f64,
     pub playback_rate: f64,
     pub video_width: u32,
+    pub video_height: u32,
     pub paused: bool,
     pub ended: bool,
     pub seeking: bool,
@@ -200,6 +201,31 @@ impl<'a> Reader<'a> {
         Ok(player)
     }
 
+    pub(super) async fn request_height(&mut self, player: &str, height: u32) -> Result<()> {
+        let quality = match height {
+            360 => "medium",
+            480 => "large",
+            720 => "hd720",
+            1080 => "hd1080",
+            _ => bail!("unsupported comparison height"),
+        };
+        // This watch-page hint is optional. Only the measured video height counts as evidence.
+        let setter = self.property(player, "setPlaybackQualityRange").await?;
+        if let Some(method) = setter["objectId"]
+            .as_str()
+            .filter(|_| setter["type"] == "function")
+        {
+            self.call(
+                method,
+                "Function.prototype.call",
+                json!([{"objectId":player},{"value":quality},{"value":quality}]),
+                POLL_GROUP,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn video(
         &mut self,
         document: i64,
@@ -271,6 +297,7 @@ impl<'a> Reader<'a> {
                 "currentTime",
                 "playbackRate",
                 "videoWidth",
+                "videoHeight",
                 "paused",
                 "ended",
                 "seeking",
@@ -309,8 +336,14 @@ impl<'a> Reader<'a> {
         )
         .await?;
         if let Some(player) = player {
-            self.optional_method(player, "playVideo", START_GROUP)
-                .await?;
+            self.optional_method(player, "mute", START_GROUP).await?;
+            if !self
+                .optional_method(player, "playVideo", START_GROUP)
+                .await?
+                .is_null()
+            {
+                return Ok(None);
+            }
         }
         let play = self
             .call(

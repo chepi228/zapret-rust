@@ -8,6 +8,7 @@ use crate::{
 };
 use anyhow::Result;
 use futures_util::{StreamExt, stream};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
@@ -212,6 +213,28 @@ pub(crate) struct Router {
     cf_ws_backoff: Mutex<BTreeMap<String, Instant>>,
     preferred_cf: Mutex<BTreeMap<u16, String>>,
     dial_limit: Semaphore,
+    observations: Mutex<BTreeMap<Dc, RouteMetrics>>,
+}
+
+#[derive(Default)]
+struct RouteMetrics {
+    pool_hits: u64,
+    pool_empty: u64,
+    pool_lookup_us: u64,
+    dial_slots: u64,
+    dial_wait_us: u64,
+    available: u64,
+    failed: u64,
+    total_route_us: u64,
+}
+
+impl RouteMetrics {
+    fn row(&self, dc: Dc) -> Value {
+        json!({"dc":dc.number,"traffic":if dc.media{"media"}else{"messages"},"test":dc.test,
+            "pool_hits":self.pool_hits,"pool_empty":self.pool_empty,"pool_lookup_us":self.pool_lookup_us,
+            "dial_slots":self.dial_slots,"dial_wait_us":self.dial_wait_us,
+            "route_ok":self.available,"route_failed":self.failed,"route_total_us":self.total_route_us})
+    }
 }
 
 impl Router {
@@ -243,7 +266,34 @@ impl Router {
             cf_ws_backoff: Mutex::default(),
             preferred_cf: Mutex::default(),
             dial_limit: Semaphore::new(24),
+            observations: Mutex::default(),
         }
+    }
+
+    fn observe(&self, dc: Dc, update: impl FnOnce(&mut RouteMetrics)) {
+        if let Ok(mut stats) = self.observations.lock() {
+            update(stats.entry(dc).or_default());
+        }
+    }
+
+    pub(crate) fn metrics(&self) -> Value {
+        let rows = self
+            .observations
+            .lock()
+            .ok()
+            .map(|stats| stats.iter().map(|(&dc, s)| s.row(dc)).collect::<Vec<_>>());
+        json!({"schema":1,"scope":"BridgeProcessLifetime","rows":rows})
+    }
+
+    async fn dial_slot(&self, dc: Dc) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        let started = Instant::now();
+        let permit = self.dial_limit.acquire().await.ok()?;
+        let elapsed = started.elapsed().as_micros() as u64;
+        self.observe(dc, |s| {
+            s.dial_slots += 1;
+            s.dial_wait_us = s.dial_wait_us.saturating_add(elapsed);
+        });
+        Some(permit)
     }
 
     pub(crate) fn maintain(&self, tasks: &mut JoinSet<()>) {
@@ -293,13 +343,39 @@ impl Router {
     }
 
     async fn select(&self, dc: Dc) -> Option<Upstream> {
+        let start = Instant::now();
+        let selected = self.select_route(dc).await;
+        let elapsed = start.elapsed().as_micros() as u64;
+        self.observe(dc, |s| {
+            if selected.is_some() {
+                s.available += 1
+            } else {
+                s.failed += 1
+            }
+            s.total_route_us = s.total_route_us.saturating_add(elapsed);
+        });
+        selected
+    }
+
+    async fn select_route(&self, dc: Dc) -> Option<Upstream> {
         if let Some(pool) = self.direct.get(&dc) {
-            if let Some(socket) = pool.take() {
+            let start = Instant::now();
+            let socket = pool.take();
+            let lookup = start.elapsed().as_micros() as u64;
+            self.observe(dc, |s| {
+                if socket.is_some() {
+                    s.pool_hits += 1
+                } else {
+                    s.pool_empty += 1
+                }
+                s.pool_lookup_us = s.pool_lookup_us.saturating_add(lookup);
+            });
+            if let Some(socket) = socket {
                 return Some(Upstream::Ws(Box::new(socket), "telegram-ws"));
             }
             if dc.test && !self.config.force_test_dc {
                 // Explicit test-mode handshakes can use a cold direct route.
-                if let Some(socket) = self.first_ws(pool.endpoints.clone()).await {
+                if let Some(socket) = self.first_ws(dc, pool.endpoints.clone()).await {
                     return Some(Upstream::Ws(Box::new(socket), "telegram-ws"));
                 }
             } else if dc.media && !dc.test {
@@ -309,7 +385,7 @@ impl Router {
                 return tokio::select! {
                     biased;
                     Some(route) = self.fallback(dc) => Some(route),
-                    Some(socket) = self.first_ws(pool.endpoints.clone()) =>
+                    Some(socket) = self.first_ws(dc,pool.endpoints.clone()) =>
                         Some(Upstream::Ws(Box::new(socket), "telegram-ws")),
                     else => None,
                 };
@@ -326,13 +402,13 @@ impl Router {
             .iter()
             .map(|domain| dc.worker(domain, secure))
             .collect();
-        if let Some(socket) = self.first_ws(workers).await {
+        if let Some(socket) = self.first_ws(dc, workers).await {
             return Some(Upstream::Ws(Box::new(socket), "cf-worker"));
         }
         if self.config.cfproxy && !dc.test {
             let hosts = self.cf_hosts(dc);
             if dc.media && self.config.h2_enabled() {
-                if let Some(lane) = self.h2_lane(&hosts).await {
+                if let Some(lane) = self.h2_lane(dc, &hosts).await {
                     return Some(Upstream::H2(lane));
                 }
             }
@@ -340,11 +416,11 @@ impl Router {
                 .into_iter()
                 .map(|host| websocket(host, "/apiws".into(), secure))
                 .collect();
-            if let Some(socket) = self.first_ws(endpoints).await {
+            if let Some(socket) = self.first_ws(dc, endpoints).await {
                 return Some(Upstream::Ws(Box::new(socket), "cf-ws"));
             }
         }
-        self.tcp_fallback(dc.tcp_ip()).await.map(Upstream::Tcp)
+        self.tcp_fallback(dc).await.map(Upstream::Tcp)
     }
 
     fn cf_hosts(&self, dc: Dc) -> Vec<String> {
@@ -365,7 +441,7 @@ impl Router {
         hosts
     }
 
-    async fn first_ws(&self, endpoints: Vec<WsEndpoint>) -> Option<Ws> {
+    async fn first_ws(&self, dc: Dc, endpoints: Vec<WsEndpoint>) -> Option<Ws> {
         let probes = endpoints.into_iter().map(|endpoint| async move {
             let key = format!("{}{}", endpoint.host, endpoint.path);
             if self
@@ -377,7 +453,7 @@ impl Router {
             {
                 return None;
             }
-            let _permit = self.dial_limit.acquire().await.ok()?;
+            let _permit = self.dial_slot(dc).await?;
             let connection = timeout(
                 PROBE_TIME,
                 transport::connect_ws(&endpoint, self.config.buffer_size),
@@ -397,7 +473,7 @@ impl Router {
         first_route(probes).await
     }
 
-    async fn h2_lane(&self, hosts: &[String]) -> Option<Arc<h2::Lane>> {
+    async fn h2_lane(&self, dc: Dc, hosts: &[String]) -> Option<Arc<h2::Lane>> {
         // Reuse any already verified lane before opening more connections.
         for host in hosts {
             let slot = self.h2_slot(host)?;
@@ -421,7 +497,7 @@ impl Router {
             if slot.retry_at.is_some_and(|until| until > Instant::now()) {
                 return None;
             }
-            let _permit = self.dial_limit.acquire().await.ok()?;
+            let _permit = self.dial_slot(dc).await?;
             match timeout(
                 PROBE_TIME,
                 h2::Lane::connect(host.clone(), self.config.buffer_size),
@@ -462,13 +538,14 @@ impl Router {
         )
     }
 
-    async fn tcp_fallback(&self, address: Ipv4Addr) -> Option<TcpStream> {
+    async fn tcp_fallback(&self, dc: Dc) -> Option<TcpStream> {
+        let address = dc.tcp_ip();
         let slot = self.tcp.lock().ok()?.entry(address).or_default().clone();
         let mut slot = slot.try_lock().ok()?;
         if slot.retry_at.is_some_and(|until| until > Instant::now()) {
             return None;
         }
-        let _permit = self.dial_limit.acquire().await.ok()?;
+        let _permit = self.dial_slot(dc).await?;
         match transport::open_tcp(&address.to_string(), 443, self.config.buffer_size).await {
             Ok(stream) => {
                 *slot = Backoff::default();
@@ -568,6 +645,14 @@ mod tests {
             Some(Upstream::Ws(_, "telegram-ws"))
         ));
         drop(server.await.unwrap());
+        let stats = router.metrics();
+        let rows = stats["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["traffic"], "media");
+        assert_eq!(rows[0]["pool_empty"], 1);
+        assert_eq!(rows[0]["pool_hits"], 0);
+        assert_eq!(rows[0]["route_ok"], 1);
+        assert!(rows[0]["dial_slots"].as_u64().unwrap() >= 1);
     }
 
     #[test]
