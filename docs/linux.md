@@ -1,14 +1,14 @@
 # Пакетный движок zapret-rust для Linux
 
-Preview для Linux x86_64 использует NFQUEUE и запускает пользовательские сценарии через Luna Core. На вход подаются исходящие TCP-пакеты IPv4 и IPv6 из цепочки `output`. Движок умеет пропустить или отклонить пакет, изменить данные с сохранением длины либо разделить HTTP-запрос или TLS ClientHello на TCP-сегменты. Сборке нужны glibc 2.34 или новее, OpenSSL 3 и системные корневые сертификаты. [Архив движка Linux x86_64](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.tar.gz) · [SHA-256](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.tar.gz.sha256)
+Preview для Linux x86_64 использует NFQUEUE и запускает пользовательские сценарии через Luna Core. На вход подаются исходящие TCP-пакеты IPv4 и IPv6 из цепочки `output`. Движок умеет пропустить или отклонить пакет, изменить данные с сохранением длины либо разделить HTTP-запрос или TLS ClientHello на TCP-сегменты. Сборке нужны glibc 2.34 или новее, OpenSSL 3 и системные корневые сертификаты. [Архив движка Linux x86_64](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.2.tar.gz) · [SHA-256](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.2.tar.gz.sha256)
 
 ## Проверка после распаковки
 
 Сохраните архив и соседний файл `.sha256` в одной папке. Команда `engine --dry-run` загружает Lua и проверяет выбранную функцию без прав администратора.
 
 ```sh
-sha256sum -c zapret-rust-v1.5-linux-x86_64-engine-preview.tar.gz.sha256
-tar -xzf zapret-rust-v1.5-linux-x86_64-engine-preview.tar.gz
+sha256sum -c zapret-rust-v1.5-linux-x86_64-engine-preview.2.tar.gz.sha256
+tar -xzf zapret-rust-v1.5-linux-x86_64-engine-preview.2.tar.gz
 cd zapret-rust
 ./zapret-rust engine --dry-run --lua-init lua/web.lua --lua-desync web:pos=1,midsld
 ```

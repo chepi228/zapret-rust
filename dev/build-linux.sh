@@ -40,14 +40,14 @@ install -d -- "$package/licenses" "$package/lua"
 install -m 755 -- "$binary" "$package/zapret-rust"
 install -m 644 -- docs/linux.md "$package/README.md"
 install -m 644 -- linux/lua/web.lua "$package/lua/web.lua"
-install -m 644 -- licenses/LICENSE licenses/LICENSE-tg-ws-proxy.txt "$package/licenses"
+install -m 644 -- licenses/LICENSE licenses/LICENSE-zapret2.txt licenses/LICENSE-tg-ws-proxy.txt "$package/licenses"
 cargo metadata --locked --manifest-path native/Cargo.toml \
     --format-version 1 --filter-platform "$target" > "$stage/metadata.json"
 cargo run --locked --manifest-path native/Cargo.toml --target-dir "$build" \
     -p zapret-core --example linux_notices -- "$stage/metadata.json" "$sysroot" \
     "$package/licenses/LICENSE-rust.txt"
 
-name="zapret-rust-v$version-linux-$arch-engine-preview.tar.gz"
+name="zapret-rust-v$version-linux-$arch-engine-preview.2.tar.gz"
 tar -C "$stage" -czf "$stage/$name" zapret-rust
 (cd "$stage" && sha256sum "$name" > "$name.sha256")
 # Publish prepared files without overwriting a previously built candidate.

@@ -2,7 +2,7 @@
 
 **YouTube, Discord и Telegram Desktop в Windows 10/11 x64.** Если провайдер ограничивает доступ через DPI, zapret-rust помогает подобрать стратегию для вашего подключения. Из одного меню можно запустить обход, проверить загрузку вложений Discord и подключить Telegram к локальному мосту.
 
-**[Windows x64](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-windows-x64.zip)** · **[Пакетный движок для Linux x86_64 · preview](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.tar.gz)** · [Релиз 1.5](https://github.com/chepi228/zapret-rust/releases/tag/v1.5) · [История версий](CHANGELOG.md) · [English](README.en.md)
+**[Windows x64](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-windows-x64.zip)** · **[Пакетный движок для Linux x86_64 · preview](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.2.tar.gz)** · [Релиз 1.5](https://github.com/chepi228/zapret-rust/releases/tag/v1.5) · [История версий](CHANGELOG.md) · [English](README.en.md)
 
 ## Первый запуск в Windows
 
@@ -103,7 +103,7 @@ Preview пакета Linux запускает Rust-движок через `./za
 
 В первой публикации Linux для 1.5 был отдельный прокси с HTTPS-проверкой и мостом Telegram. [Архив Linux SOCKS5](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64.tar.gz)
 
-[Контрольные суммы релиза 1.5](https://github.com/chepi228/zapret-rust/releases/download/v1.5/SHA256SUMS.txt) · [SHA-256 Linux preview](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.tar.gz.sha256)
+[Контрольные суммы релиза 1.5](https://github.com/chepi228/zapret-rust/releases/download/v1.5/SHA256SUMS.txt) · [SHA-256 Linux preview](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.2.tar.gz.sha256)
 
 ## Состав и лицензии
 

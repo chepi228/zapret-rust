@@ -2,7 +2,7 @@
 
 **YouTube, Discord and Telegram Desktop on Windows 10/11 x64.** If your ISP restricts access through deep packet inspection (DPI), zapret-rust helps you choose a strategy for your connection. One menu lets you start the bypass, test Discord attachments and connect Telegram to a local bridge.
 
-**[Windows x64](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-windows-x64.zip)** · **[Linux x86_64 packet engine preview](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.tar.gz)** · [Release 1.5](https://github.com/chepi228/zapret-rust/releases/tag/v1.5) · [Version history](CHANGELOG.md) · [Русский](README.md)
+**[Windows x64](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-windows-x64.zip)** · **[Linux x86_64 packet engine preview](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.2.tar.gz)** · [Release 1.5](https://github.com/chepi228/zapret-rust/releases/tag/v1.5) · [Version history](CHANGELOG.md) · [Русский](README.md)
 
 ## Start on Windows
 
@@ -97,7 +97,7 @@ The Linux preview runs the Rust packet engine with `./zapret-rust engine`. It re
 
 The first Linux archive published for 1.5 contains the separate SOCKS5 proxy, HTTPS checks and the Telegram bridge. [Linux SOCKS5 archive](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64.tar.gz)
 
-[Release 1.5 checksums](https://github.com/chepi228/zapret-rust/releases/download/v1.5/SHA256SUMS.txt) · [Linux preview SHA-256](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.tar.gz.sha256)
+[Release 1.5 checksums](https://github.com/chepi228/zapret-rust/releases/download/v1.5/SHA256SUMS.txt) · [Linux preview SHA-256](https://github.com/chepi228/zapret-rust/releases/download/v1.5/zapret-rust-v1.5-linux-x86_64-engine-preview.2.tar.gz.sha256)
 
 ## Components and credits
 
